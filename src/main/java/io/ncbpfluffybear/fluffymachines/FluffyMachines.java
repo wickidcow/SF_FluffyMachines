@@ -47,7 +47,7 @@ public class FluffyMachines extends JavaPlugin implements SlimefunAddon {
 
     @Override
     public void onEnable() {
-        getLogger().info("Maintained by wickidcow | Report issues: " + getBugTrackerURL());
+        getLogger().info("✦ 🧰 Loading FluffyMachines... ✦ | Maintained by wickidcow | Report issues: " + getBugTrackerURL());
         instance = this;
 
         try {
