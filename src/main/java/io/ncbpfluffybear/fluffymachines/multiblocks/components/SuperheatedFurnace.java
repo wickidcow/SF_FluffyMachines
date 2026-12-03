@@ -24,6 +24,7 @@ import me.mrCookieSlime.Slimefun.api.item_transport.ItemTransportFlow;
 import net.guizhanss.fluffymachines.utils.MetalUtils;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Entity;
@@ -35,6 +36,9 @@ import org.bukkit.inventory.ItemStack;
 import javax.annotation.Nonnull;
 import java.util.List;
 import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 /**
  * Melts and stores dusts and ingots
@@ -70,6 +74,7 @@ public class SuperheatedFurnace extends NonHopperableBlock {
         SlimefunItems.TIN_INGOT, SlimefunItems.SILVER_INGOT, SlimefunItems.MAGNESIUM_INGOT};
 
     private final int OVERFLOW_AMOUNT = 3240;
+    private final Set<Location> reserveWithdrawals = ConcurrentHashMap.newKeySet();
 
     private final ItemSetting<Boolean> breakOnlyWhenEmpty = new ItemSetting<>(this, "break-only-when-empty", false);
 
@@ -143,6 +148,10 @@ public class SuperheatedFurnace extends NonHopperableBlock {
             @Override
             public void onPlayerBreak(@Nonnull BlockBreakEvent e, @Nonnull ItemStack item, @Nonnull List<ItemStack> drops) {
                 Block b = e.getBlock();
+                if (reserveWithdrawals.contains(b.getLocation())) {
+                    e.setCancelled(true);
+                    return;
+                }
                 Player p = e.getPlayer();
                 BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
 
@@ -171,61 +180,53 @@ public class SuperheatedFurnace extends NonHopperableBlock {
                         return;
                     }
 
+                    if (stored > 0) {
+                        // Never let the core remove the record until every reserved unit is delivered.
+                        e.setCancelled(true);
+                        Location location = b.getLocation();
+                        if (!reserveWithdrawals.add(location)) {
+                            return;
+                        }
+                        try {
+                            SlimefunItem registered = type == null ? null : SlimefunItem.getById(type + "_DUST");
+                            if (registered == null) {
+                                Utils.send(p, "&cThe Foundry's saved metal type could not be resolved.");
+                                return;
+                            }
+                            int requested = Math.min(stored, OVERFLOW_AMOUNT);
+                            if (stored > OVERFLOW_AMOUNT) {
+                                Utils.send(p, "&eThe Foundry contains more than " + OVERFLOW_AMOUNT + " items! "
+                                    + "Only dropping up to " + OVERFLOW_AMOUNT + " items!");
+                            }
+                            int remaining = stored;
+                            int budget = requested;
+                            while (budget > 0) {
+                                int attempted = Math.min(budget, Constants.MAX_STACK_SIZE);
+                                Delivery delivery = deliverDust(b, registered.getItem(), attempted);
+                                if (delivery.accepted() > 0) {
+                                    remaining -= delivery.accepted();
+                                    // Commit each observed delivery before attempting the next spawn.
+                                    StorageCacheUtils.setData(location, "stored", String.valueOf(remaining));
+                                }
+                                budget -= attempted;
+                                if (delivery.stop() || delivery.accepted() != attempted) {
+                                    break;
+                                }
+                            }
+                            updateIndicator(b);
+                            if (remaining != 0) {
+                                // Keep the retained machine's physical slots untouched as well.
+                                return;
+                            }
+                        } finally {
+                            reserveWithdrawals.remove(location);
+                        }
+                        e.setCancelled(false);
+                    }
+
                     inv.dropItems(b.getLocation(), INPUT_SLOT);
                     inv.dropItems(b.getLocation(), DUST_OUTPUT_SLOT);
                     inv.dropItems(b.getLocation(), INGOT_OUTPUT_SLOT);
-
-                    if (stored > 0) {
-                        int stackSize = Constants.MAX_STACK_SIZE;
-                        ItemStack dust = SlimefunItem.getById(type + "_DUST").getItem();
-
-                        if (stored > OVERFLOW_AMOUNT) {
-
-                            Utils.send(p, "&eThe Foundry contains more than " + OVERFLOW_AMOUNT + " items! " +
-                                "Only dropping " + OVERFLOW_AMOUNT + " items!");
-                            int toRemove = OVERFLOW_AMOUNT;
-                            while (toRemove >= stackSize) {
-
-                                b.getWorld().dropItemNaturally(b.getLocation(), new CustomItemStack(dust, stackSize));
-
-                                toRemove = toRemove - stackSize;
-                            }
-
-                            if (toRemove > 0) {
-                                b.getWorld().dropItemNaturally(b.getLocation(), new CustomItemStack(dust, toRemove));
-                            }
-
-                            StorageCacheUtils.setData(b.getLocation(), "stored", String.valueOf(stored - OVERFLOW_AMOUNT));
-
-                            e.setCancelled(true);
-                            updateIndicator(b);
-                            return;
-                        } else {
-
-                            // Everything greater than 1 stack
-                            while (stored >= stackSize) {
-
-                                b.getWorld().dropItemNaturally(b.getLocation(), new CustomItemStack(dust, stackSize));
-
-                                stored = stored - stackSize;
-                            }
-
-                            // Drop remaining, if there is any
-                            if (stored > 0) {
-                                b.getWorld().dropItemNaturally(b.getLocation(), new CustomItemStack(dust, stored));
-                            }
-
-                            String stand = StorageCacheUtils.getData(b.getLocation(), "stand");
-                            if (stand != null) {
-                                Bukkit.getEntity(UUID.fromString(stand)).remove();
-                            }
-
-                            // In case they use an explosive pick
-                            StorageCacheUtils.setData(b.getLocation(), "stored", "0");
-                            updateIndicator(b);
-                            return;
-                        }
-                    }
 
                     String stand = StorageCacheUtils.getData(b.getLocation(), "stand");
                     if (stand != null) {
@@ -237,6 +238,39 @@ public class SuperheatedFurnace extends NonHopperableBlock {
                 }
             }
         };
+    }
+
+    private record Delivery(int accepted, boolean stop) {
+    }
+
+    /**
+     * The spawn callback captures only this newly created entity, before any
+     * synchronous ItemSpawnEvent listeners run. Never debit a rejected spawn.
+     * A same-identity reduction is accounted for at its actual amount; a
+     * transformed or oversized spawned entity is rolled back, not counted.
+     */
+    private Delivery deliverDust(Block block, ItemStack template, int attempted) {
+        ItemStack expected = template.clone();
+        expected.setAmount(attempted);
+        Item[] created = new Item[1];
+        boolean interrupted = false;
+        try {
+            block.getWorld().dropItemNaturally(block.getLocation(), expected.clone(), entity -> created[0] = entity);
+        } catch (RuntimeException failure) {
+            interrupted = true;
+            Bukkit.getLogger().log(Level.WARNING, "Foundry dust spawn interrupted at " + block.getLocation(), failure);
+        }
+        Item entity = created[0];
+        if (entity == null || !entity.isValid() || entity.isDead()) {
+            return new Delivery(0, true);
+        }
+        ItemStack actual = entity.getItemStack();
+        if (!expected.isSimilar(actual) || actual.getAmount() <= 0 || actual.getAmount() > attempted) {
+            // Only the entity created for this specific attempt is eligible for rollback.
+            entity.remove();
+            return new Delivery(0, true);
+        }
+        return new Delivery(actual.getAmount(), interrupted || actual.getAmount() != attempted);
     }
 
     protected void constructMenu(BlockMenuPreset preset) {
@@ -266,12 +300,16 @@ public class SuperheatedFurnace extends NonHopperableBlock {
 
             @Override
             public boolean isSynchronized() {
-                return false;
+                // Reserve and inventory changes must serialize with GUI and break callbacks.
+                return true;
             }
         });
     }
 
     protected void tick(Block b) {
+        if (reserveWithdrawals.contains(b.getLocation())) {
+            return;
+        }
         BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
 
         ItemStack inputItem = inv.getItemInSlot(INPUT_SLOT);
@@ -369,6 +407,9 @@ public class SuperheatedFurnace extends NonHopperableBlock {
     }
 
     private void retrieveDust(BlockMenu menu, Block b, boolean isRightClicked) {
+        if (reserveWithdrawals.contains(b.getLocation())) {
+            return;
+        }
 
         if (StorageCacheUtils.getData(b.getLocation(), "stored") == null)
             return;
@@ -402,6 +443,9 @@ public class SuperheatedFurnace extends NonHopperableBlock {
     }
 
     private void retrieveIngot(BlockMenu menu, Block b, boolean isRightClicked) {
+        if (reserveWithdrawals.contains(b.getLocation())) {
+            return;
+        }
 
         if (StorageCacheUtils.getData(b.getLocation(), "stored") == null)
             return;

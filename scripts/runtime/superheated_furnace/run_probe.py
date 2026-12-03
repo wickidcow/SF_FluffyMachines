@@ -135,6 +135,34 @@ def validate_receipts(run: dict, restart: dict, mode: str, token: str) -> set[st
     return failures
 
 
+def validate_withdrawals(transfer: dict, restart: dict) -> None:
+    # Independent native oracle. No missing cases, false facts, or retry accounting.
+    expected = {
+        "overflow-ordinary": (4000, 3240, True, 51),
+        "overflow-cancelled": (4000, 0, True, 1),
+        "overflow-partial": (4000, 64, True, 2),
+        "overflow-reduced": (4000, 32, True, 1),
+        "overflow-transformed": (4000, 0, True, 1),
+        "overflow-oversized": (4000, 0, True, 1),
+        "small-ordinary": (37, 37, False, 1),
+        "small-cancelled": (37, 0, True, 1),
+    }
+    rows = transfer["withdrawals"]
+    if len(rows) != len(expected) or {row["name"] for row in rows} != set(expected):
+        raise ValueError("Native withdrawal case set incomplete or duplicated")
+    for row in rows:
+        initial, delivered, cancelled, attempts = expected[row["name"]]
+        if (row["initial"] != initial or row["stored_after"] != str(initial - delivered)
+                or row["live_dust"] != delivered or row["foreign_entities"] != 0
+                or row["cancelled"] is not cancelled or row["attempts"] != attempts
+                or any(row[k] is not True for k in ("slots_retained", "template_retained", "record_retained", "passed"))):
+            raise ValueError("Native reserve delivery conservation failed: " + row["name"])
+    retained = {name for name, (_, _, cancelled, _) in expected.items() if cancelled}
+    rows = restart["withdrawals"]
+    if len(rows) != len(retained) or {row["name"] for row in rows} != retained or any(row["passed"] is not True for row in rows):
+        raise ValueError("Retained withdrawal records failed native restart")
+
+
 def verify_loaded_binaries(report: dict, supplied: dict, work: Path) -> dict:
     """Bind the observed runtime code sources/resources to the supplied immutable inputs."""
     expected = {"core": "io.github.thebusybiscuit.slimefun4.implementation.Slimefun",
@@ -475,6 +503,8 @@ def main() -> int:
     probe_data = work / "plugins" / "FluffyFurnaceProbe"
     probe_data.mkdir()
     (probe_data / "run-token.txt").write_text(token + "\n", encoding="utf-8")
+    if args.expect == "fixed":
+        (probe_data / "withdrawal-checks.txt").write_text("required\n", encoding="utf-8")
     manifest["run_token"] = token
     manifest["phases"].append(server_cycle(work, java, "transfers", "run", args.timeout))
     if manifest["phases"][-1]["result"].get("fatal"):
@@ -495,7 +525,15 @@ def main() -> int:
         retained_index = work / "evidence" / "paper-remap-index.json"
         shutil.copy2(remap_index, retained_index)
         manifest["paper_remap_index"] = {"path": str(retained_index), "sha256": digest(remap_index)}
+    withdrawal_checkpoint = probe_data / "withdrawal-fixtures.json"
+    if args.expect == "fixed":
+        withdrawal_hash = digest(withdrawal_checkpoint)
+        shutil.copy2(withdrawal_checkpoint, work / "evidence" / "withdrawal-fixtures.json")
+        manifest["withdrawal_checkpoint_sha256"] = withdrawal_hash
     manifest["phases"].append(server_cycle(work, java, "restart", "read", args.timeout))
+    if args.expect == "fixed" and (digest(withdrawal_checkpoint) != withdrawal_hash
+            or digest(work / "evidence" / "withdrawal-fixtures.json") != withdrawal_hash):
+        raise RuntimeError("Withdrawal restart expectations changed during read JVM")
     if digest(checkpoint) != checkpoint_hash or digest(retained_checkpoint) != checkpoint_hash:
         raise RuntimeError("Original restart expectations changed during the read JVM")
     manifest["restart_checkpoint_unchanged"] = True
@@ -510,6 +548,8 @@ def main() -> int:
     validation_error = None
     try:
         failures = validate_receipts(transfer, restart, args.expect, token)
+        if args.expect == "fixed":
+            validate_withdrawals(transfer, restart)
         if verify_loaded_binaries(transfer, supplied, work) != before_bindings or verify_loaded_binaries(restart, supplied, work) != before_bindings:
             raise ValueError("Loaded runtime sources changed across restart")
     except (ValueError, TypeError, KeyError, OSError) as failure:
