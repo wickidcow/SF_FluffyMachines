@@ -73,7 +73,9 @@ jobs:
           grep -Fq '<finalName>SF_FluffyMachines${project.version}</finalName>' pom.xml
           grep -Fq "api-version: '1.21.11'" src/main/resources/plugin.yml
       - name: Verify native restart readiness and complete case-set contract
-        run: python3 -m unittest scripts.test_native_restart_readiness scripts.test_paper_stable_runtime_pin -v
+        run: |
+          python3 -m unittest scripts.test_native_restart_readiness scripts.test_paper_stable_runtime_pin scripts.test_superheated_furnace_probe -v
+          python3 -O -m unittest scripts.test_superheated_furnace_probe -v
       - name: Verify Doctor migration safety contract
         run: python3 scripts/verify_doctor_migration.py .
       - name: Diagnose test-runtime Adventure and MockBukkit dependency mediation
@@ -173,6 +175,70 @@ jobs:
               '--expect', 'fixed',
           ], check=True)
           PY
+      - name: Verify native furnace capacity and restart on pinned Paper runtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          CORE=".native-inputs/Slimefun-Legacy4.1.83.jar"
+          curl --fail --show-error --silent --location --retry 2 \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 20 --max-time 240 \
+            -o "$CORE" "https://github.com/wickidcow/Slimefun-Legacy/releases/download/v4.1.83/Slimefun-Legacy4.1.83.jar"
+          test "$(stat -c '%s' "$CORE")" -eq 8930873
+          printf '1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73  %s\n' "$CORE" | sha256sum --check --status
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          def sha256(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+
+          head = git('rev-parse', 'HEAD')
+          if head != os.environ['GITHUB_SHA'] or git('status', '--porcelain', '--untracked-files=no'):
+              raise SystemExit('Furnace checks require the clean exact workflow source')
+          inputs = json.loads(Path('.native-inputs/inputs.json').read_text())
+          if inputs.get('result') != 'PASS' or not {'1.21.11', '26.3'}.issubset(inputs['paper']):
+              raise SystemExit('Verified minimum and current Paper inputs are required')
+          addon = Path('target') / os.environ['OUTPUT_NAME']
+          core = Path('.native-inputs/Slimefun-Legacy4.1.83.jar')
+          receipt = {
+              'schema': 1, 'result': 'INCOMPLETE', 'source_commit': head,
+              'source_tree': git('rev-parse', 'HEAD^{tree}'),
+              'build_api_core_commit': git('-C', '.deps/Slimefun-Legacy', 'rev-parse', 'HEAD'),
+              'runtime_core_source': '07999236e2a66a55fb4fb510c869afc3f19194b4',
+              'core_sha256': sha256(core), 'addon_sha256': sha256(addon), 'lanes': [],
+              'source_binding': 'Clean same-job checkout/build and runtime binary hashes; addon has no embedded Git revision',
+          }
+          destination = Path('.native-capacity/source.json')
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          if destination.exists():
+              raise SystemExit('Refusing stale furnace source receipt')
+          destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          for version in ('1.21.11', '26.3'):
+              work = Path('.native-capacity') / version
+              subprocess.run([
+                  'python3', 'scripts/runtime/superheated_furnace/run_probe.py',
+                  '--paper', inputs['paper'][version]['path'], '--core', str(core.resolve()),
+                  '--addon', str(addon.resolve()), '--work-dir', str(work),
+                  '--runtime-template', str(Path('.native-backpacks') / version),
+                  '--java', str(Path(os.environ['JAVA_HOME']) / 'bin/java'), '--expect', 'fixed',
+              ], check=True)
+              manifest = work / 'evidence/manifest.json'
+              result = json.loads(manifest.read_text())
+              if (result.get('result') != 'PASS' or result['inputs']['addon']['sha256'] != receipt['addon_sha256']
+                      or result['inputs']['core']['sha256'] != receipt['core_sha256']):
+                  raise SystemExit('Native furnace result does not bind to the same-job binaries')
+              receipt['lanes'].append({'version': version, 'manifest_sha256': sha256(manifest)})
+              destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          if (git('rev-parse', 'HEAD') != head or git('status', '--porcelain', '--untracked-files=no')
+                  or sha256(addon) != receipt['addon_sha256'] or sha256(core) != receipt['core_sha256']):
+              raise SystemExit('Furnace source or binaries changed during native checks')
+          receipt['result'] = 'PASS'
+          destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
       - name: Upload native backpack regression evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -182,6 +248,8 @@ jobs:
             .native-inputs/inputs.json
             .native-backpacks/*/evidence/*
             .native-current/*/evidence/*
+            .native-capacity/source.json
+            .native-capacity/*/evidence/*
           include-hidden-files: true
           if-no-files-found: warn
       - name: Stage and verify versioned JAR
