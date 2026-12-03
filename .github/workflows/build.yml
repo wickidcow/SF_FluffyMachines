@@ -175,7 +175,7 @@ jobs:
               '--expect', 'fixed',
           ], check=True)
           PY
-      - name: Verify native furnace capacity and restart on pinned Paper runtimes
+      - name: Verify native furnace and Barrel conservation and restart against published v83
         shell: bash
         run: |
           set -euo pipefail
@@ -198,7 +198,7 @@ jobs:
 
           head = git('rev-parse', 'HEAD')
           if head != os.environ['GITHUB_SHA'] or git('status', '--porcelain', '--untracked-files=no'):
-              raise SystemExit('Furnace checks require the clean exact workflow source')
+              raise SystemExit('Published-v83 checks require the clean exact workflow source')
           inputs = json.loads(Path('.native-inputs/inputs.json').read_text())
           if inputs.get('result') != 'PASS' or not {'1.21.11', '26.3'}.issubset(inputs['paper']):
               raise SystemExit('Verified minimum and current Paper inputs are required')
@@ -231,11 +231,28 @@ jobs:
               if (result.get('result') != 'PASS' or result['inputs']['addon']['sha256'] != receipt['addon_sha256']
                       or result['inputs']['core']['sha256'] != receipt['core_sha256']):
                   raise SystemExit('Native furnace result does not bind to the same-job binaries')
-              receipt['lanes'].append({'version': version, 'manifest_sha256': sha256(manifest)})
+              barrel_work = Path('.native-v83-backpacks') / version
+              subprocess.run([
+                  'python3', 'scripts/runtime/run_backpack_transfer_probe.py',
+                  '--paper', inputs['paper'][version]['path'], '--core', str(core.resolve()),
+                  '--addon', str(addon.resolve()), '--work-dir', str(barrel_work),
+                  '--runtime-template', str(Path('.native-backpacks') / version),
+                  '--java', str(Path(os.environ['JAVA_HOME']) / 'bin/java'), '--expect', 'fixed',
+              ], check=True)
+              barrel_manifest = barrel_work / 'evidence/manifest.json'
+              barrel_result = json.loads(barrel_manifest.read_text())
+              if (barrel_result.get('result') != 'PASS'
+                      or barrel_result['inputs']['addon']['sha256'] != receipt['addon_sha256']
+                      or barrel_result['inputs']['core']['sha256'] != receipt['core_sha256']):
+                  raise SystemExit('Native Barrel result does not bind to the same-job binaries')
+              receipt['lanes'].append({
+                  'version': version, 'manifest_sha256': sha256(manifest),
+                  'barrel_manifest_sha256': sha256(barrel_manifest),
+              })
               destination.write_text(json.dumps(receipt, indent=2) + '\n')
           if (git('rev-parse', 'HEAD') != head or git('status', '--porcelain', '--untracked-files=no')
                   or sha256(addon) != receipt['addon_sha256'] or sha256(core) != receipt['core_sha256']):
-              raise SystemExit('Furnace source or binaries changed during native checks')
+              raise SystemExit('Published-v83 source or binaries changed during native checks')
           receipt['result'] = 'PASS'
           destination.write_text(json.dumps(receipt, indent=2) + '\n')
           PY
@@ -250,6 +267,7 @@ jobs:
             .native-current/*/evidence/*
             .native-capacity/source.json
             .native-capacity/*/evidence/*
+            .native-v83-backpacks/*/evidence/*
           include-hidden-files: true
           if-no-files-found: warn
       - name: Stage and verify versioned JAR
