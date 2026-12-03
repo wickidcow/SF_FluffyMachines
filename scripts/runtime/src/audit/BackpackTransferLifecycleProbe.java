@@ -1413,7 +1413,8 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                     });
             var single = new me.mrCookieSlime.CSCoreLibPlugin.general.Inventory.ClickAction(true, false);
             for (boolean reserve : new boolean[] {true, false}) {
-                for (boolean cancel : new boolean[] {false, true}) {
+                for (String mode : List.of("accepted", "cancelled", "transformed", "oversized", "reentrant")) {
+                    boolean delivered = mode.equals("accepted") || mode.equals("reentrant");
                     barrel.setStored(block, reserve ? 13 : 0);
                     menu.replaceExistingItem(31, Utils.keyItem(template));
                     menu.replaceExistingItem(24, null);
@@ -1428,9 +1429,21 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                                 if (at.getWorld() != world || at.distanceSquared(loc) > 16) return;
                                 if (!template.isSimilar(spawn.getEntity().getItemStack())) return;
                                 spawned.add(spawn.getEntity());
-                                if (cancel) spawn.setCancelled(true);
+                                switch (mode) {
+                                    case "cancelled" -> spawn.setCancelled(true);
+                                    case "transformed" -> spawn.getEntity().setItemStack(new ItemStack(Material.DIRT));
+                                    case "oversized" -> {
+                                        ItemStack enlarged = template.clone();
+                                        enlarged.setAmount(2);
+                                        spawn.getEntity().setItemStack(enlarged);
+                                    }
+                                    case "reentrant" -> {
+                                        if (spawned.size() == 1) barrel.extract(fullPlayer, menu, block, single);
+                                    }
+                                    default -> { }
+                                }
                             }, this, false);
-                    String label = (reserve ? "reserve" : "buffer") + (cancel ? " cancelled" : " accepted");
+                    String label = (reserve ? "reserve " : "buffer ") + mode;
                     try {
                         barrel.extract(fullPlayer, menu, block, single);
                         long live = spawned.stream().filter(e -> e.isValid() && !e.isDead())
@@ -1438,9 +1451,14 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                         int retained = reserve ? barrel.getStored(block)
                                 : menu.getItemInSlot(25) == null ? 0 : menu.getItemInSlot(25).getAmount();
                         check.that(spawned.size() == 1, label + ": exactly one real spawn attempt");
-                        check.that(live == (cancel ? 0 : 1), label + ": only an accepted item is live");
-                        check.that(retained == (cancel ? 13 : 12), label + ": exact retained quantity");
+                        check.that(live == (delivered ? 1 : 0), label + ": only an accepted item is live");
+                        check.that(retained == (delivered ? 12 : 13), label + ": exact retained quantity");
                         check.that(retained + live == 13, label + ": no loss or duplication");
+                        if (delivered && spawned.size() == 1) {
+                            check.that(Arrays.equals(template.serializeAsBytes(),
+                                    spawned.get(0).getItemStack().serializeAsBytes()),
+                                    label + ": delivered item retains exact native bytes");
+                        }
                         check.that(barrel.visibleContents(block).safe()
                                 && barrel.visibleContents(block).amount() == retained,
                                 label + ": authoritative visible count matches retained quantity");
