@@ -202,16 +202,34 @@ public class AutoTableSaw extends SlimefunItem implements EnergyNetComponent {
             return;
         }
 
-        if (getCharge(block.getLocation()) < getEnergyConsumption()) {
+        final Location location = block.getLocation();
+        final long energyCost = getEnergyConsumption();
+        if (getChargeLong(location) < energyCost) {
             return;
         }
 
-        BlockMenu menu = StorageCacheUtils.getMenu(block.getLocation());
+        BlockMenu menu = StorageCacheUtils.getMenu(location);
+        if (menu == null || menu.locked()) {
+            return;
+        }
         tableSawRecipes.forEach((input, output) -> {
             if (menu.getItemInSlot(inputSlots[0]) != null
                 && SlimefunUtils.isItemSimilar(menu.getItemInSlot(inputSlots[0]), input, true, false)
                 && menu.fits(output, outputSlots)) {
 
+                // Recipe consumers can execute callbacks. Reserve each attempt's
+                // own budget before its input/output effects, including reentry.
+                if (StorageCacheUtils.getMenu(location) != menu || menu.locked()) {
+                    return;
+                }
+                long charge = getChargeLong(location);
+                if (charge < energyCost) {
+                    return;
+                }
+                removeCharge(location, energyCost);
+                if (getChargeLong(location) != charge - energyCost) {
+                    return;
+                }
                 menu.consumeItem(inputSlots[0]);
                 menu.pushItem(output.clone(), outputSlots);
             }

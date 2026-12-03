@@ -1,0 +1,12 @@
+name: FluffyEnergyProbe
+version: 1.0
+main: audit.EnergyConservationProbe
+api-version: '1.21.11'
+depend: [Slimefun, FluffyMachines]
+commands:
+  fluffyenergyprobe:
+    description: Disposable native energy conservation witness
+    permission: fluffyenergyprobe.run
+permissions:
+  fluffyenergyprobe.run:
+    default: op

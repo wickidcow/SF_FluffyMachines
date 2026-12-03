@@ -275,7 +275,7 @@ public class AutoCraftingTable extends SlimefunItem implements EnergyNetComponen
             return;
         }
 
-        if (getCharge(block.getLocation()) < getEnergyConsumption()) {
+        if (getChargeLong(block.getLocation()) < getEnergyConsumption()) {
             BlockMenu menu = StorageCacheUtils.getMenu(block.getLocation());
             if (menu.hasViewer()) {
                 menu.replaceExistingItem(statusSlot, new CustomItemStack(new ItemStack(Material.RED_STAINED_GLASS_PANE),
@@ -394,7 +394,7 @@ public class AutoCraftingTable extends SlimefunItem implements EnergyNetComponen
 
                 // We found the entire recipe! No need to pass on.
                 if (!passOn) {
-                    craft(menu, recipe.getFirstValue().clone());
+                    craft(block, menu, recipe.getFirstValue().clone());
                     return;
                 }
             }
@@ -431,7 +431,7 @@ public class AutoCraftingTable extends SlimefunItem implements EnergyNetComponen
                                 new CustomItemStack(new ItemStack(Material.GREEN_STAINED_GLASS_PANE),
                                         "&a&lCrafting"));
                     }
-                    craft(menu, recipe.getFirstValue().clone());
+                    craft(block, menu, recipe.getFirstValue().clone());
                     return;
 
                 } else {
@@ -450,12 +450,31 @@ public class AutoCraftingTable extends SlimefunItem implements EnergyNetComponen
         }
     }
 
-    private void craft(BlockMenu menu, ItemStack item) {
+    private void craft(Block block, BlockMenu menu, ItemStack item) {
+        Location location = block.getLocation();
+        if (StorageCacheUtils.getMenu(location) != menu || menu.locked()) {
+            return;
+        }
         if (!menu.fits(item, getOutputSlots())) {
             if (menu.hasViewer()) {
                 menu.replaceExistingItem(statusSlot, new CustomItemStack(new ItemStack(Material.RED_STAINED_GLASS_PANE),
                         "&c&lOutput full"));
             }
+            return;
+        }
+
+        // Reserve this accepted recipe's budget before invoking any input or
+        // output callback. The tick's earlier balance may already have changed.
+        if (StorageCacheUtils.getMenu(location) != menu || menu.locked()) {
+            return;
+        }
+        final long energyCost = getEnergyConsumption();
+        long charge = getChargeLong(location);
+        if (charge < energyCost) {
+            return;
+        }
+        removeCharge(location, energyCost);
+        if (getChargeLong(location) != charge - energyCost) {
             return;
         }
 

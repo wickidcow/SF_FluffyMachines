@@ -39,30 +39,44 @@ public class AdvancedChargingBench extends AContainer {
 
     @Override
     protected void tick(Block b) {
-        if (getCharge(b.getLocation()) < getEnergyConsumption()) {
+        final int blockTier;
+        try {
+            blockTier = Integer.parseInt(StorageCacheUtils.getData(b.getLocation(), "tier"));
+        } catch (NumberFormatException unreadableTier) {
+            // Do not invent a tier or rewrite historical machine data.
+            return;
+        }
+        if (blockTier < 0 || blockTier > 100) {
+            return;
+        }
+        // Publish a valid block's compatibility capacity before admission so an
+        // undercharged high-tier bench can refill beyond the default capacity.
+        // Admission and payment still use only this block's captured tier.
+        tier = blockTier;
+        final long energyCost = (long) ENERGY_CONSUMPTION * (blockTier + 1);
+        if (getChargeLong(b.getLocation()) < energyCost) {
             return;
         }
 
         BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
-        tier = Integer.parseInt(StorageCacheUtils.getData(b.getLocation(), "tier"));
 
         for (int slot : getInputSlots()) {
             ItemStack item = inv.getItemInSlot(slot);
 
-            if (charge(b, inv, slot, item, tier)) {
+            if (charge(b, inv, slot, item, blockTier, energyCost)) {
                 return;
             }
         }
     }
 
-    private boolean charge(Block b, BlockMenu inv, int slot, ItemStack item, int tier) {
+    private boolean charge(Block b, BlockMenu inv, int slot, ItemStack item, int tier, long energyCost) {
         SlimefunItem sfItem = SlimefunItem.getByItem(item);
 
         if (sfItem instanceof Rechargeable) {
             float charge = CHARGE + CHARGE * tier;
 
             if (((Rechargeable) sfItem).addItemCharge(item, charge)) {
-                removeCharge(b.getLocation(), getEnergyConsumption());
+                removeCharge(b.getLocation(), energyCost);
             } else if (inv.fits(item, getOutputSlots())) {
                 inv.pushItem(item, getOutputSlots());
                 inv.replaceExistingItem(slot, null);
