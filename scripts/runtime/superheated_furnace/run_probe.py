@@ -148,13 +148,24 @@ def validate_withdrawals(transfer: dict, restart: dict) -> None:
         "small-ordinary": (37, 37, False, 1),
         "small-cancelled": (37, 0, True, 1),
         "overflow-opposite-corner": (4000, 3240, True, 51),
+        "throw-before-first": (4000, 0, True, 0),
+        "throw-after-first": (4000, 64, True, 1),
+        "throw-before-second": (4000, 64, True, 1),
+        "throw-after-second": (4000, 128, True, 2),
     }
+    fault_calls = {"throw-before-first": 1, "throw-after-first": 1,
+                   "throw-before-second": 2, "throw-after-second": 2}
     rows = transfer["withdrawals"]
     if len(rows) != len(expected) or {row["name"] for row in rows} != set(expected):
         raise ValueError("Native withdrawal case set incomplete or duplicated")
     for row in rows:
         initial, delivered, cancelled, attempts = expected[row["name"]]
-        if (row["initial"] != initial or row["stored_after"] != str(initial - delivered)
+        fault = row["name"] in fault_calls
+        if (row["registered_handler"] is not (not fault)
+                or row["spawn_calls"] != fault_calls.get(row["name"], attempts)
+                or row["fault_reports"] != (1 if fault else 0)
+                or row["return_matches_record"] is not True
+                or row["initial"] != initial or row["stored_after"] != str(initial - delivered)
                 or row["live_dust"] != delivered or row["foreign_entities"] != 0
                 or row["cancelled"] is not cancelled or row["attempts"] != attempts
                 or len(row["immediate_attempts"]) != attempts

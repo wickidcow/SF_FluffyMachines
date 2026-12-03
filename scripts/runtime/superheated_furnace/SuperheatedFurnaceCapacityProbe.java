@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import me.mrCookieSlime.Slimefun.api.inventory.BlockMenu;
 import net.kyori.adventure.text.Component;
@@ -186,7 +188,11 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                 new WithdrawalSpec("overflow-removed", 4000, "remove", 0, true),
                 new WithdrawalSpec("small-ordinary", 37, "ordinary", 37, false),
                 new WithdrawalSpec("small-cancelled", 37, "cancel", 0, true),
-                new WithdrawalSpec("overflow-opposite-corner", 4000, "ordinary", 3240, true));
+                new WithdrawalSpec("overflow-opposite-corner", 4000, "ordinary", 3240, true),
+                new WithdrawalSpec("throw-before-first", 4000, "throw-before-first", 0, true),
+                new WithdrawalSpec("throw-after-first", 4000, "throw-after-first", 64, true),
+                new WithdrawalSpec("throw-before-second", 4000, "throw-before-second", 64, true),
+                new WithdrawalSpec("throw-after-second", 4000, "throw-after-second", 128, true));
         // A real player breaking a block has an entity-loaded destination.
         // A chunk ticket alone is not an entity-load barrier in this no-client fixture.
         Chunk destination = world.getChunkAt(256, 256);
@@ -252,8 +258,39 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                     default -> throw new UnsupportedOperationException("Unexpected synthetic player call: " + method.getName());
                 });
         BlockBreakEvent event = new BlockBreakEvent(location.getBlock(), player);
+        boolean injected = spec.mode().startsWith("throw-");
+        int[] spawnCalls = {0};
+        int[] faultReports = {0};
+        int[] returnedReserve = {-1};
         try {
-            if (!furnace.callItemHandler(BlockBreakHandler.class,
+            if (injected) {
+                // Invoke the exact private production reserve operation with an explicit
+                // faulting spawn boundary. No synthetic fault is installed in production,
+                // and these four cases are not represented as registered break-handler tests.
+                event.setCancelled(true);
+                RuntimeException fault = new IllegalStateException("isolated native spawn fault");
+                int failOn = spec.mode().endsWith("second") ? 2 : 1;
+                boolean before = spec.mode().startsWith("throw-before");
+                BiConsumer<ItemStack, Consumer<Item>> spawn = (stack, capture) -> {
+                    int call = ++spawnCalls[0];
+                    if (call == failOn && before) throw fault;
+                    world.dropItemNaturally(location.clone().add(0.5, 0.5, 0.5), stack, capture);
+                    if (call == failOn) throw fault;
+                };
+                Consumer<RuntimeException> report = failure -> {
+                    if (failure != fault) throw new IllegalStateException("Unexpected spawn exception", failure);
+                    faultReports[0]++;
+                };
+                try {
+                    var operation = SuperheatedFurnace.class.getDeclaredMethod("withdrawReserve",
+                            org.bukkit.block.Block.class, ItemStack.class, int.class, BiConsumer.class, Consumer.class);
+                    operation.setAccessible(true);
+                    returnedReserve[0] = (Integer) operation.invoke(furnace, location.getBlock(), dust,
+                            spec.stored(), spawn, report);
+                } catch (ReflectiveOperationException failure) {
+                    throw new IllegalStateException("Production reserve operation fault probe failed", failure);
+                }
+            } else if (!furnace.callItemHandler(BlockBreakHandler.class,
                     handler -> handler.onPlayerBreak(event, new ItemStack(Material.AIR), new ArrayList<>()))) {
                 throw new IllegalStateException("Registered break handler missing");
             }
@@ -278,6 +315,10 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
             row.put("stored_after", StorageCacheUtils.getData(location, "stored"));
             row.put("live_dust", amount); row.put("foreign_entities", foreign);
             row.put("attempts", attempted.size()); row.put("cancelled", event.isCancelled());
+            row.put("registered_handler", !injected);
+            row.put("spawn_calls", injected ? spawnCalls[0] : attempted.size());
+            row.put("fault_reports", faultReports[0]);
+            row.put("return_matches_record", !injected || Integer.toString(returnedReserve[0]).equals(row.get("stored_after")));
             row.put("immediate_attempts", immediate);
             row.put("quantity_conserved", spec.stored() == Integer.parseInt((String) row.get("stored_after")) + amount);
             row.put("slots_retained", java.util.Objects.equals(inputBefore, encode(menu.getItemInSlot(10)))
@@ -293,7 +334,9 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                     && amount == spec.delivered() && foreign == 0 && event.isCancelled() == spec.cancelled()
                     && Boolean.TRUE.equals(row.get("quantity_conserved"))
                     && Boolean.TRUE.equals(row.get("slots_retained")) && Boolean.TRUE.equals(row.get("template_retained"))
-                    && Boolean.TRUE.equals(row.get("record_retained")) && !attempted.isEmpty());
+                    && Boolean.TRUE.equals(row.get("record_retained"))
+                    && Boolean.TRUE.equals(row.get("return_matches_record"))
+                    && (injected ? faultReports[0] == 1 : !attempted.isEmpty()));
             withdrawals.add(row);
             live.forEach(Item::remove);
             return blocks.saveBlockInventoryAsync(data).thenRun(() -> {
@@ -309,7 +352,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         try {
             List<Map<String, Object>> saved = JSON.fromJson(Files.readString(getDataFolder().toPath()
                     .resolve("withdrawal-fixtures.json")), new TypeToken<List<Map<String, Object>>>() {}.getType());
-            if (saved == null || saved.size() != 10) throw new IllegalStateException("Withdrawal restart fixtures missing");
+            if (saved == null || saved.size() != 14) throw new IllegalStateException("Withdrawal restart fixtures missing");
             CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
             for (Map<String, Object> fixture : saved) {
                 if (!Boolean.TRUE.equals(fixture.get("cancelled"))) continue;

@@ -39,6 +39,8 @@ import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * Melts and stores dusts and ingots
@@ -193,27 +195,15 @@ public class SuperheatedFurnace extends NonHopperableBlock {
                                 Utils.send(p, "&cThe Foundry's saved metal type could not be resolved.");
                                 return;
                             }
-                            int requested = Math.min(stored, OVERFLOW_AMOUNT);
                             if (stored > OVERFLOW_AMOUNT) {
                                 Utils.send(p, "&eThe Foundry contains more than " + OVERFLOW_AMOUNT + " items! "
                                     + "Only dropping up to " + OVERFLOW_AMOUNT + " items!");
                             }
-                            int remaining = stored;
-                            int budget = requested;
-                            while (budget > 0) {
-                                int attempted = Math.min(budget, Constants.MAX_STACK_SIZE);
-                                Delivery delivery = deliverDust(b, registered.getItem(), attempted);
-                                if (delivery.accepted() > 0) {
-                                    remaining -= delivery.accepted();
-                                    // Commit each observed delivery before attempting the next spawn.
-                                    StorageCacheUtils.setData(location, "stored", String.valueOf(remaining));
-                                }
-                                budget -= attempted;
-                                if (delivery.stop() || delivery.accepted() != attempted) {
-                                    break;
-                                }
-                            }
-                            updateIndicator(b);
+                            int remaining = withdrawReserve(b, registered.getItem(), stored,
+                                    (stack, capture) -> b.getWorld().dropItemNaturally(
+                                            b.getLocation().add(0.5, 0.5, 0.5), stack, capture),
+                                    failure -> Bukkit.getLogger().log(Level.WARNING,
+                                            "Foundry dust spawn interrupted at " + b.getLocation(), failure));
                             if (remaining != 0) {
                                 // Keep the retained machine's physical slots untouched as well.
                                 return;
@@ -240,6 +230,30 @@ public class SuperheatedFurnace extends NonHopperableBlock {
         };
     }
 
+    // Private production operation: the caller owns the location and the withdrawal guard.
+    // The explicit spawn operation also permits isolated native fault injection without
+    // replacing the delivery accounting, introducing a global hook or modifying the JAR.
+    private int withdrawReserve(Block block, ItemStack template, int stored,
+            BiConsumer<ItemStack, Consumer<Item>> spawn, Consumer<RuntimeException> reportFailure) {
+        int remaining = stored;
+        int budget = Math.min(stored, OVERFLOW_AMOUNT);
+        while (budget > 0) {
+            int attempted = Math.min(budget, Constants.MAX_STACK_SIZE);
+            Delivery delivery = deliverDust(block, template, attempted, spawn, reportFailure);
+            if (delivery.accepted() > 0) {
+                remaining -= delivery.accepted();
+                // Commit each observed delivery before attempting the next spawn.
+                StorageCacheUtils.setData(block.getLocation(), "stored", String.valueOf(remaining));
+            }
+            budget -= attempted;
+            if (delivery.stop() || delivery.accepted() != attempted) {
+                break;
+            }
+        }
+        updateIndicator(block);
+        return remaining;
+    }
+
     private record Delivery(int accepted, boolean stop) {
     }
 
@@ -249,7 +263,8 @@ public class SuperheatedFurnace extends NonHopperableBlock {
      * A same-identity reduction is accounted for at its actual amount; a
      * transformed or oversized spawned entity is rolled back, not counted.
      */
-    private Delivery deliverDust(Block block, ItemStack template, int attempted) {
+    private Delivery deliverDust(Block block, ItemStack template, int attempted,
+            BiConsumer<ItemStack, Consumer<Item>> spawn, Consumer<RuntimeException> reportFailure) {
         // A chunk can have block data before its entities are loaded. Do not
         // start a delivery while the destination cannot confirm entity admission.
         if (!block.getChunk().isEntitiesLoaded()) {
@@ -260,13 +275,10 @@ public class SuperheatedFurnace extends NonHopperableBlock {
         Item[] created = new Item[1];
         boolean interrupted = false;
         try {
-            // Paper randomizes each horizontal coordinate by +/- 0.25. Center
-            // the origin so a chunk-edge block cannot spawn into an unloaded neighbor.
-            block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5),
-                    expected.clone(), entity -> created[0] = entity);
+            spawn.accept(expected.clone(), entity -> created[0] = entity);
         } catch (RuntimeException failure) {
             interrupted = true;
-            Bukkit.getLogger().log(Level.WARNING, "Foundry dust spawn interrupted at " + block.getLocation(), failure);
+            reportFailure.accept(failure);
         }
         Item entity = created[0];
         if (entity == null) {
