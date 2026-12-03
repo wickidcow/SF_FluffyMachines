@@ -74,8 +74,10 @@ jobs:
           grep -Fq "api-version: '1.21.11'" src/main/resources/plugin.yml
       - name: Verify native restart readiness and complete case-set contract
         run: |
-          python3 -m unittest scripts.test_native_restart_readiness scripts.test_paper_stable_runtime_pin scripts.test_superheated_furnace_probe -v
+          python3 -m unittest scripts.test_native_restart_readiness scripts.test_paper_stable_runtime_pin scripts.test_superheated_furnace_probe scripts.test_energy_probe scripts.test_paxel_native_nbt -v
           python3 -O -m unittest scripts.test_superheated_furnace_probe -v
+          python3 -O -m unittest scripts.test_energy_probe -v
+          python3 -O -m unittest scripts.test_paxel_native_nbt -v
       - name: Verify Doctor migration safety contract
         run: python3 scripts/verify_doctor_migration.py .
       - name: Diagnose test-runtime Adventure and MockBukkit dependency mediation
@@ -256,6 +258,102 @@ jobs:
           receipt['result'] = 'PASS'
           destination.write_text(json.dumps(receipt, indent=2) + '\n')
           PY
+      - name: Verify funded growth charging and crafting costs with native restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, importlib.util, json, os, subprocess
+          from pathlib import Path
+
+          def sha256(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+
+          source_root = Path('scripts/runtime/energy')
+          source_files = ('run_probe.py', 'compare_native_nbt.py', 'plugin.yml',
+                          'src/audit/EnergyConservationProbe.java')
+          probe_sources = {name: sha256(source_root / name) for name in source_files}
+          spec = importlib.util.spec_from_file_location('energy_probe', source_root / 'run_probe.py')
+          probe = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(probe)
+          head = git('rev-parse', 'HEAD')
+          if head != os.environ['GITHUB_SHA'] or git('status', '--porcelain', '--untracked-files=no'):
+              raise SystemExit('Energy checks require the clean exact workflow source')
+          inputs = json.loads(Path('.native-inputs/inputs.json').read_text())
+          if inputs.get('result') != 'PASS' or not {'1.21.11', '26.3'}.issubset(inputs['paper']):
+              raise SystemExit('Both verified energy runtime endpoints are required')
+          addon = Path('target') / os.environ['OUTPUT_NAME']
+          core = Path('.native-inputs/Slimefun-Legacy4.1.83.jar')
+          if (core.stat().st_size != 8930873 or sha256(core)
+                  != '1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73'):
+              raise SystemExit('Energy checks require the exact published v83 core')
+          receipt = {
+              'schema': 1, 'result': 'INCOMPLETE', 'source_commit': head,
+              'source_tree': git('rev-parse', 'HEAD^{tree}'),
+              'build_api_core_commit': git('-C', '.deps/Slimefun-Legacy', 'rev-parse', 'HEAD'),
+              'runtime_core_source': '07999236e2a66a55fb4fb510c869afc3f19194b4',
+              'core_sha256': sha256(core), 'addon_sha256': sha256(addon),
+              'probe_sources': probe_sources, 'lanes': [],
+              'scope': 'Registered machine costs and native persistence; no concurrent regulator or Folia proof',
+          }
+          destination = Path('.native-energy/source.json')
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          if destination.exists():
+              raise SystemExit('Refusing a stale energy source receipt')
+          destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          for version in ('1.21.11', '26.3'):
+              paper = Path(inputs['paper'][version]['path'])
+              binaries = {'addon': probe.jar_input(addon.resolve()),
+                          'core': probe.jar_input(core.resolve()),
+                          'paper': probe.jar_input(paper.resolve())}
+              if any(binaries['paper'][key] != inputs['paper'][version][key] for key in ('size', 'sha256')):
+                  raise SystemExit('Energy server bytes differ from the verified Paper pin')
+              work = Path('.native-energy') / version
+              subprocess.run([
+                  'python3', str(source_root / 'run_probe.py'),
+                  '--paper', str(paper.resolve()), '--core', str(core.resolve()),
+                  '--addon', str(addon.resolve()), '--work-dir', str(work),
+                  '--runtime-template', str(Path('.native-backpacks') / version),
+                  '--java', str(Path(os.environ['JAVA_HOME']) / 'bin/java'), '--expect', 'fixed',
+              ], check=True)
+              manifest = work / 'evidence/manifest.json'
+              result = json.loads(manifest.read_text())
+              if (result.get('result') != 'PASS' or result.get('expected_mode') != 'fixed'
+                      or result.get('inputs') != binaries or result.get('probe_sources') != probe_sources
+                      or result.get('helper', {}).get('source_sha256')
+                          != probe_sources['src/audit/EnergyConservationProbe.java']
+                      or result.get('binary_identity_retained') is not True
+                      or result.get('native_restart_typed_item_parity') is not True
+                      or result.get('native_restart_refill_item_parity') is not True):
+                  raise SystemExit('Energy proof does not bind to this fixed candidate and helper')
+              phases = result['phases']
+              if [phase['label'] for phase in phases] != ['bootstrap', 'transfers', 'restart']:
+                  raise SystemExit('Incomplete native energy process evidence')
+              failures = [entry for phase in phases for entry in phase['log_checks']['plugin_failures']]
+              if not probe.validate_reports(phases[1]['result'], phases[2]['result'], 'fixed', failures)['accepted']:
+                  raise SystemExit('All32 funded-operation and34 independent restart/refill cases are required')
+              for phase in phases:
+                  if phase['exit_code'] != 0 or sha256(phase['log']) != phase['log_sha256']:
+                      raise SystemExit('Native energy logs or shutdown status changed')
+              raw = work / 'plugins/FluffyEnergyProbe'
+              receipt['lanes'].append({
+                  'version': version, 'paper': binaries['paper'],
+                  'manifest_sha256': sha256(manifest),
+                  'fixtures_sha256': sha256(raw / 'fixtures.json'),
+                  'restart_encodings_sha256': sha256(raw / 'restart-encodings.json'),
+                  'restart_active_encodings_sha256': sha256(raw / 'restart-active-encodings.json'),
+              })
+              destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          if (git('rev-parse', 'HEAD') != head or git('status', '--porcelain', '--untracked-files=no')
+                  or sha256(addon) != receipt['addon_sha256'] or sha256(core) != receipt['core_sha256']
+                  or {name: sha256(source_root / name) for name in source_files} != probe_sources):
+              raise SystemExit('Energy source, helper or binaries changed during verification')
+          receipt['result'] = 'PASS'
+          destination.write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
       - name: Upload native backpack regression evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -268,6 +366,9 @@ jobs:
             .native-capacity/source.json
             .native-capacity/*/evidence/*
             .native-v83-backpacks/*/evidence/*
+            .native-energy/source.json
+            .native-energy/*/evidence/*
+            .native-energy/*/plugins/FluffyEnergyProbe/*.json
           include-hidden-files: true
           if-no-files-found: warn
       - name: Stage and verify versioned JAR

@@ -979,6 +979,290 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                 throw new IllegalStateException("Production Paxel conversion unavailable", ex);
             }
             return check;
+        }).thenCompose(check -> paxelRegisteredInteractions().thenApply(registered -> {
+            check.assertions.addAll(registered.assertions);
+            check.notes.addAll(registered.notes);
+            return check;
+        }));
+    }
+
+
+    /**
+     * Execute registered Paxel event executors against a real native
+     * CraftPlayer/PlayerInventory. Fixture-only reflection constructs detached
+     * server players; all inventory reads/writes and player data persistence use
+     * the actual public APIs. No connection, login or whole-event-bus claim.
+     */
+    private CompletableFuture<Check> paxelRegisteredInteractions() {
+        return owner(() -> {
+            Check check = new Check();
+            try {
+            SlimefunItem registered = SlimefunItem.getById("PAXEL");
+            if (!(registered instanceof io.ncbpfluffybear.fluffymachines.items.tools.Paxel))
+                throw new IllegalStateException("Registered production Paxel missing");
+            List<Map<String, Object>> fixtures = new ArrayList<>();
+            Location origin = new Location(world, 6144, 64, 6144);
+            holdChunk(origin);
+            holdChunk(origin.clone().add(0, 0, -3));
+            org.bukkit.entity.ArmorStand victim = world.spawn(origin.clone().add(0, 0, -3),
+                    org.bukkit.entity.ArmorStand.class, stand -> {
+                        stand.setGravity(false);
+                        stand.setInvulnerable(true);
+                        stand.customName(Component.text("Paxel registered-handler fixture"));
+                    });
+            double victimHealth = victim.getHealth();
+            List<String> modes = List.of("mine_shovel", "mine_axe", "mine_pickaxe", "combat",
+                    "cancelled_mine", "cancelled_hit", "other_item_mine", "other_item_hit", "replaced_before_mine");
+            int rowIndex = 0;
+            for (String tier : List.of("DIAMOND", "NETHERITE")) for (int amount : new int[] {1, 3}) {
+                for (String mode : modes) {
+                    final String label = tier.toLowerCase(java.util.Locale.ROOT) + "-" + amount + "-" + mode;
+                    final boolean hit = mode.equals("combat") || mode.endsWith("_hit");
+                    final boolean cancelled = mode.startsWith("cancelled_");
+                    final boolean foreign = mode.startsWith("other_item_");
+                    final boolean replaced = mode.equals("replaced_before_mine");
+                    final boolean changes = !cancelled && !foreign && !replaced;
+                    final Material initial = Material.valueOf(tier + (mode.equals("mine_pickaxe") ? "_AXE"
+                            : mode.equals("mine_axe") || hit ? "_SHOVEL" : "_PICKAXE"));
+                    final Material target = Material.valueOf(tier + (mode.equals("mine_shovel") ? "_SHOVEL"
+                            : mode.equals("mine_pickaxe") ? "_PICKAXE" : "_AXE"));
+                    Location location = origin.clone().add((rowIndex % 4) * 4, 0, (rowIndex / 4) * 3);
+                    rowIndex++;
+                    holdChunk(location);
+                    final int heldSlot = 5;
+                    UUID playerId = UUID.nameUUIDFromBytes(("PaxelNative:" + label).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    String playerName = "PaxelNative" + rowIndex;
+                    org.bukkit.entity.Player player = nativePaxelPlayer(playerId, playerName, heldSlot);
+                    org.bukkit.inventory.PlayerInventory storage = player.getInventory();
+                    check.that(storage.getSize() == 43 && storage.getClass().getName().equals("org.bukkit.craftbukkit.inventory.CraftInventoryPlayer")
+                                    && storage.getHolder() == player && !player.isOnline(),
+                            label + ": real detached native player has the complete 43-slot PlayerInventory");
+                    ItemStack tool = rich(initial, amount, "paxel-registered-" + label);
+                    var meta = tool.getItemMeta();
+                    meta.displayName(Component.text("Historical-rich Paxel " + tier, NamedTextColor.AQUA)
+                            .decoration(TextDecoration.ITALIC, false));
+                    meta.lore(List.of(Component.text("Original owner presentation", NamedTextColor.GRAY),
+                            Component.text("All three tool modes", NamedTextColor.DARK_GREEN)));
+                    meta.setUnbreakable(true);
+                    ((org.bukkit.inventory.meta.Damageable) meta).setDamage(17);
+                    var model = meta.getCustomModelDataComponent();
+                    model.setFloats(List.of(2201302F));
+                    meta.setCustomModelDataComponent(model);
+                    var pdc = meta.getPersistentDataContainer();
+                    pdc.set(new NamespacedKey(this, "paxel_owner"), PersistentDataType.STRING, "player-owned");
+                    pdc.set(new NamespacedKey(this, "paxel_bytes"), PersistentDataType.BYTE_ARRAY, new byte[] {0, 1, -1, 7});
+                    pdc.set(new NamespacedKey(this, "paxel_ints"), PersistentDataType.INTEGER_ARRAY, new int[] {7, -4, Integer.MAX_VALUE});
+                    var nested = pdc.getAdapterContext().newPersistentDataContainer();
+                    nested.set(new NamespacedKey(this, "nested_owner"), PersistentDataType.STRING, "original-owner");
+                    nested.set(new NamespacedKey(this, "nested_counter"), PersistentDataType.LONG, 9_007_199_254_741_111L);
+                    pdc.set(new NamespacedKey(this, "paxel_nested"), PersistentDataType.TAG_CONTAINER, nested);
+                    tool.setItemMeta(meta);
+                    tool.addUnsafeEnchantment(org.bukkit.enchantments.Enchantment.EFFICIENCY, 2);
+                    tool.addUnsafeEnchantment(org.bukkit.enchantments.Enchantment.UNBREAKING, 3);
+                    Slimefun.getItemDataService().setItemData(tool, foreign ? "REINFORCED_PLATE" : "PAXEL");
+                    storage.setItem(heldSlot, tool);
+                    for (int slot : new int[] {0, 8, 17, 35, 36, 37, 38, 39, 40, 41, 42})
+                        storage.setItem(slot, rich(Material.EMERALD, 7 + slot % 11, "paxel-other-" + label + "-" + slot));
+                    ItemStack original = storage.getItem(heldSlot).clone();
+                    List<String> before = encodeItems(storage.getContents());
+                    ItemStack detached = original.withType(target);
+                    check.that(Arrays.equals(original.serializeAsBytes(), storage.getItem(heldSlot).serializeAsBytes()),
+                            label + ": detached withType leaves the original physical held stack byte-exact");
+                    check.that(storage.getItemInMainHand().getAmount() == amount && storage.getHeldItemSlot() == heldSlot,
+                            label + ": exact source quantity and nonzero selected slot are present before production runs");
+                    Block mining = location.clone().add(2, 0, 0).getBlock();
+                    mining.setType(mode.equals("mine_shovel") ? Material.DIRT : mode.equals("mine_pickaxe") ? Material.STONE : Material.OAK_LOG, false);
+                    ItemStack eventHand = storage.getItem(heldSlot);
+                    org.bukkit.event.Event event = hit
+                            ? org.bukkit.event.entity.EntityDamageByEntityEvent.class.getConstructor(
+                                org.bukkit.entity.Entity.class, org.bukkit.entity.Entity.class,
+                                org.bukkit.event.entity.EntityDamageEvent.DamageCause.class,
+                                org.bukkit.damage.DamageSource.class, double.class).newInstance(player, victim,
+                                org.bukkit.event.entity.EntityDamageEvent.DamageCause.ENTITY_ATTACK,
+                                org.bukkit.damage.DamageSource.builder(org.bukkit.damage.DamageType.PLAYER_ATTACK).build(), 4.0)
+                            : new org.bukkit.event.block.BlockDamageEvent(player, mining, BlockFace.UP, eventHand, false);
+                    ((org.bukkit.event.Cancellable) event).setCancelled(cancelled);
+                    List<org.bukkit.plugin.RegisteredListener> production = Arrays.stream(event.getHandlers().getRegisteredListeners())
+                            .filter(listener -> listener.getListener() == registered).toList();
+                    check.that(production.size() == 1 && production.getFirst().isIgnoringCancelled()
+                                    && production.getFirst().getPlugin().isEnabled(),
+                            label + ": exactly one enabled production event registration retains ignoreCancelled");
+                    if (production.size() != 1) throw new IllegalStateException("Actual Paxel event registration missing or duplicated");
+                    List<String> expected = new ArrayList<>(before);
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("group", tier.toLowerCase(java.util.Locale.ROOT) + "-" + amount);
+                    row.put("mode", mode); row.put("label", label);
+                    row.put("x", location.getBlockX()); row.put("y", location.getBlockY()); row.put("z", location.getBlockZ());
+                    row.put("held_slot", heldSlot); row.put("original", before.get(heldSlot));
+                    row.put("detached_candidate", Base64.getEncoder().encodeToString(detached.serializeAsBytes()));
+                    row.put("before", before); row.put("registered_priority", production.getFirst().getPriority().name());
+                    row.put("registered_plugin", production.getFirst().getPlugin().getName());
+                    org.bukkit.event.Listener earlier = new org.bukkit.event.Listener() {};
+                    try {
+                        if (replaced) {
+                            // A previous listener may replace the hand before Paxel runs.
+                            // This models that supported event ordering, not a fabricated
+                            // callback inside the synchronous conversion itself.
+                            org.bukkit.plugin.EventExecutor replace = (ignored, dispatched) -> {
+                                storage.setItem(16, storage.getItem(heldSlot));
+                                storage.setItem(heldSlot, rich(Material.GOLD_INGOT, 7, "foreign-before-paxel-" + label));
+                            };
+                            getServer().getPluginManager().registerEvent(org.bukkit.event.block.BlockDamageEvent.class,
+                                    earlier, org.bukkit.event.EventPriority.LOWEST, replace, this, false);
+                            List<org.bukkit.plugin.RegisteredListener> ordered = Arrays.stream(event.getHandlers().getRegisteredListeners())
+                                    .filter(listener -> listener.getListener() == earlier || listener.getListener() == registered).toList();
+                            check.that(ordered.size() == 2 && ordered.getFirst().getListener() == earlier,
+                                    label + ": registered earlier replacement precedes production Paxel handler");
+                            for (org.bukkit.plugin.RegisteredListener listener : ordered) {
+                                listener.callEvent(event);
+                                if (listener.getListener() == earlier) expected = encodeItems(storage.getContents());
+                            }
+                            check.that(Arrays.equals(original.serializeAsBytes(), eventHand.serializeAsBytes())
+                                            && Arrays.equals(original.serializeAsBytes(), storage.getItem(16).serializeAsBytes()),
+                                    label + ": stale event item and explicitly moved original stay byte-exact");
+                        } else {
+                            production.getFirst().callEvent(event);
+                            if (changes) expected.set(heldSlot, Base64.getEncoder().encodeToString(detached.serializeAsBytes()));
+                        }
+                    } finally {
+                        org.bukkit.event.HandlerList.unregisterAll(earlier);
+                    }
+                    ItemStack actual = storage.getItem(heldSlot);
+                    List<String> after = encodeItems(storage.getContents());
+                    check.that(expected.equals(after), label + ": complete physical native inventory equals exact expected after-image");
+                    check.that(((org.bukkit.event.Cancellable) event).isCancelled() == cancelled,
+                            label + ": production retains original event cancellation state");
+                    check.that(hit ? ((org.bukkit.event.entity.EntityDamageByEntityEvent) event).getDamage() == 4.0
+                                    : !((org.bukkit.event.block.BlockDamageEvent) event).getInstaBreak(),
+                            label + ": event damage or block break flag is unchanged");
+                    if (changes) {
+                        check.that(actual.getType() == target && actual.getAmount() == amount,
+                                label + ": correct mode reaches the selected physical slot with exact quantity");
+                        check.item(detached, actual, label + ": native held result matches full detached withType metadata and components");
+                        check.that(Arrays.equals(detached.serializeAsBytes(), actual.serializeAsBytes()),
+                                label + ": detached and production output are byte-exact native item encodings");
+                        check.that(actual.getEnchantments().equals(original.getEnchantments())
+                                        && ((org.bukkit.inventory.meta.Damageable) actual.getItemMeta()).getDamage() == 17
+                                        && actual.getItemMeta().isUnbreakable()
+                                        && original.getItemMeta().getPersistentDataContainer().equals(actual.getItemMeta().getPersistentDataContainer())
+                                        && "PAXEL".equals(Slimefun.getItemDataService().getItemData(actual).orElse(null)),
+                                label + ": enchantments, durability, full typed PDC and exact Slimefun identity survive");
+                    }
+                    row.put("expected", expected); row.put("after", after); row.put("actual", after.get(heldSlot));
+                    row.put("physical_type", actual.getType().name()); row.put("physical_amount", actual.getAmount());
+                    row.put("inventory_class", storage.getClass().getName()); row.put("native_slots", storage.getSize());
+                    row.put("event_class", event.getClass().getName());
+                    row.put("player_id", playerId.toString()); row.put("player_name", playerName);
+                    player.saveData();
+                    Path playerFile = nativePaxelPlayerFile(playerId);
+                    check.that(Files.isRegularFile(playerFile), label + ": native public saveData writes the actual player data file");
+                    row.put("player_file", playerFile.toString());
+                    row.put("player_file_sha256", nativePaxelFileHash(playerFile));
+                    fixtures.add(row);
+                }
+            }
+            check.that(victim.isValid() && victim.getHealth() == victimHealth,
+                    "Registered conversion handler has no unintended target health mutation");
+            victim.remove();
+            check.that(fixtures.size() == 36, "All two-tier, two-quantity native transition/control groups are recorded");
+            writeJson(getDataFolder().toPath().resolve("paxel-registered-restart-fixtures.json"), fixtures);
+            check.note("Actual registered BlockDamageEvent and EntityDamageByEntityEvent executors with real CraftPlayer/43-slot PlayerInventory and native saveData. Server players are detached fixture actors, never connected or added to the online list; no login, complete event-bus, client visual or Folia claim.");
+            } catch (ReflectiveOperationException | org.bukkit.event.EventException failure) {
+                throw new IllegalStateException("Registered production Paxel event execution failed", failure);
+            }
+            return check;
+        });
+    }
+
+    /** Fixture-only construction; production source and player-data format are untouched. */
+    private org.bukkit.entity.Player nativePaxelPlayer(UUID id, String name, int selected)
+            throws ReflectiveOperationException {
+        Object server = Bukkit.getServer().getClass().getMethod("getServer").invoke(Bukkit.getServer());
+        Object level = world.getClass().getMethod("getHandle").invoke(world);
+        Class<?> profileClass = Class.forName("com.mojang.authlib.GameProfile");
+        Object profile = profileClass.getConstructor(UUID.class, String.class).newInstance(id, name);
+        Class<?> information = Class.forName("net.minecraft.server.level.ClientInformation");
+        Object defaults = information.getMethod("createDefault").invoke(null);
+        Object handle = Class.forName("net.minecraft.server.level.ServerPlayer").getConstructor(
+                Class.forName("net.minecraft.server.MinecraftServer"), Class.forName("net.minecraft.server.level.ServerLevel"),
+                profileClass, information).newInstance(server, level, profile, defaults);
+        org.bukkit.entity.Player player = (org.bukkit.entity.Player) handle.getClass().getMethod("getBukkitEntity").invoke(handle);
+        Object nativeInventory = handle.getClass().getMethod("getInventory").invoke(handle);
+        // The public selected-slot setter sends a packet; this actor deliberately
+        // has no connection. Only fixture selection uses the native setter.
+        nativeInventory.getClass().getMethod("setSelectedSlot", int.class).invoke(nativeInventory, selected);
+        return player;
+    }
+
+    private Path nativePaxelPlayerFile(UUID id) throws ReflectiveOperationException {
+        Object players = Bukkit.getServer().getClass().getMethod("getHandle").invoke(Bukkit.getServer());
+        Object storage = players.getClass().getField("playerIo").get(players);
+        java.io.File directory = (java.io.File) storage.getClass().getMethod("getPlayerDir").invoke(storage);
+        return directory.toPath().resolve(id + ".dat");
+    }
+
+    private static String nativePaxelFileHash(Path path) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
+        } catch (java.io.IOException | java.security.NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("Cannot retain exact native player-data file hash", failure);
+        }
+    }
+
+    private CompletableFuture<Void> readPaxelRegisteredInteractions() {
+        final List<Map<String, Object>> fixtures;
+        try {
+            Type type = new TypeToken<List<Map<String, Object>>>() {}.getType();
+            fixtures = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                    .resolve("paxel-registered-restart-fixtures.json")), type);
+        } catch (Exception failure) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Missing Paxel native interaction receipts", failure));
+        }
+        if (fixtures == null || fixtures.size() != 36)
+            return CompletableFuture.failedFuture(new IllegalStateException("Expected every Paxel native interaction group"));
+        return owner(() -> {
+            List<Map<String, Object>> reloaded = new ArrayList<>();
+            try {
+                for (String tier : List.of("diamond", "netherite")) for (int amount : new int[] {1, 3}) {
+                    String group = tier + "-" + amount;
+                    Check check = new Check();
+                    List<Map<String, Object>> rows = fixtures.stream().filter(row -> group.equals(row.get("group"))).toList();
+                    check.that(rows.size() == 9, group + ": all three mining modes, combat, cancellation, foreign and earlier-replacement controls are present");
+                    for (Map<String, Object> row : rows) {
+                        UUID id = UUID.fromString((String) row.get("player_id"));
+                        Path path = nativePaxelPlayerFile(id);
+                        check.that(Files.isRegularFile(path) && nativePaxelFileHash(path).equals(row.get("player_file_sha256")),
+                                row.get("label") + ": exact saved native player-data file survives separate-JVM restart");
+                        org.bukkit.entity.Player player = nativePaxelPlayer(id, (String) row.get("player_name"), 0);
+                        var inventory = player.getInventory();
+                        check.that(inventory.isEmpty() && inventory.getHeldItemSlot() == 0 && !player.isOnline(),
+                                row.get("label") + ": fresh detached native player starts empty before the real loadData call");
+                        player.loadData();
+                        List<String> reopened = encodeItems(inventory.getContents());
+                        int slot = ((Number) row.get("held_slot")).intValue();
+                        check.that(inventory.getSize() == 43 && inventory.getHeldItemSlot() == slot,
+                                row.get("label") + ": complete native PlayerInventory and selected slot are restored");
+                        check.items(decodeItems(row.get("expected")), inventory.getContents(),
+                                row.get("label") + ": every native storage/equipment item survives public player-data save/load");
+                        ItemStack held = inventory.getItemInMainHand();
+                        check.that(held != null && held.getType().name().equals(row.get("physical_type"))
+                                        && held.getAmount() == ((Number) row.get("physical_amount")).intValue(),
+                                row.get("label") + ": actual selected player-slot type and quantity survive native persistence");
+                        Map<String, Object> receipt = new LinkedHashMap<>();
+                        receipt.put("label", row.get("label")); receipt.put("group", group);
+                        receipt.put("before", row.get("after")); receipt.put("after", reopened);
+                        receipt.put("native_slots", inventory.getSize()); receipt.put("inventory_class", inventory.getClass().getName());
+                        receipt.put("player_id", id.toString()); receipt.put("online", player.isOnline());
+                        reloaded.add(receipt);
+                    }
+                    check.note("Actual native PlayerDataStorage files and real CraftPlayer/PlayerInventory are reopened in a separate JVM. Actors are detached fixture players, never connected; strict full typed-NBT receipt validation runs independently in Python.");
+                    results.add(check.result("restart-paxel-native-" + group));
+                }
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Native player inventory persistence fixture unavailable", failure);
+            }
+            writeJson(getDataFolder().toPath().resolve("paxel-registered-native-reload.json"), reloaded);
+            return (Void) null;
         });
     }
 
@@ -3365,6 +3649,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
         chain = chain.thenCompose(v -> readVirtualBarrelPhysicalTransfers());
         chain = chain.thenCompose(v -> readFoundryIgnition());
         chain = chain.thenCompose(v -> readDollyLockPreservation());
+        chain = chain.thenCompose(v -> readPaxelRegisteredInteractions());
         // Require the synthetic invalid-reserve Doctor fixture to remain intact
         // in a newly started Paper JVM, then repeat the real repair operation.
         // Neither an empty display nor a successful restart proves a zero reserve.
