@@ -343,11 +343,7 @@ public class AutoAncientAltar extends SlimefunItem implements EnergyNetComponent
                 ItemStack spawnerItem = brokenSpawner.getItemForEntityType(entityType);
 
                 if (pedestalItems.equals(jarInputs)) {
-                    removeCharge(block.getLocation(), ENERGY_CONSUMPTION);
-                    for (int slot : getInputSlots()) {
-                        menu.consumeItem(slot);
-                    }
-                    menu.pushItem(spawnerItem.clone(), getOutputSlots());
+                    craft(block, menu, spawnerItem.clone());
                 }
             } catch (IllegalArgumentException ignored) {
             }
