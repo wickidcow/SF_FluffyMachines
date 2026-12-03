@@ -185,7 +185,8 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                 new WithdrawalSpec("overflow-oversized", 4000, "oversize", 0, true),
                 new WithdrawalSpec("overflow-removed", 4000, "remove", 0, true),
                 new WithdrawalSpec("small-ordinary", 37, "ordinary", 37, false),
-                new WithdrawalSpec("small-cancelled", 37, "cancel", 0, true));
+                new WithdrawalSpec("small-cancelled", 37, "cancel", 0, true),
+                new WithdrawalSpec("overflow-opposite-corner", 4000, "ordinary", 3240, true));
         // A real player breaking a block has an entity-loaded destination.
         // A chunk ticket alone is not an entity-load barrier in this no-client fixture.
         Chunk destination = world.getChunkAt(256, 256);
@@ -199,7 +200,9 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
     }
 
     private CompletableFuture<Void> withdrawalCase(WithdrawalSpec spec, int index) {
-        Location location = new Location(world, 4096 + index, 68, 4104);
+        // Exercise both corners of the same entity-loaded chunk.
+        Location location = index == 9 ? new Location(world, 4111, 68, 4111)
+                : new Location(world, 4096 + index, 68, 4104);
         location.getBlock().setType(furnace.getItem().getType(), false);
         SlimefunBlockData data = blocks.createBlock(location, furnace.getId());
         BlockMenu menu = data.getBlockMenu();
@@ -260,7 +263,8 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         List<Map<String, Object>> immediate = attempted.stream()
                 .map(entity -> Map.<String, Object>of("uuid", entity.getUniqueId().toString(),
                         "valid", entity.isValid(), "dead", entity.isDead(),
-                        "amount", entity.getItemStack().getAmount())).toList();
+                        "amount", entity.getItemStack().getAmount(),
+                        "x", entity.getLocation().getX(), "z", entity.getLocation().getZ())).toList();
         CompletableFuture<Void> delayed = new CompletableFuture<>();
         Bukkit.getScheduler().runTaskLater(this, () -> delayed.complete(null), 5);
         return delayed.thenCompose(ignored -> ownerCompose(() -> {
@@ -305,7 +309,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         try {
             List<Map<String, Object>> saved = JSON.fromJson(Files.readString(getDataFolder().toPath()
                     .resolve("withdrawal-fixtures.json")), new TypeToken<List<Map<String, Object>>>() {}.getType());
-            if (saved == null || saved.size() != 9) throw new IllegalStateException("Withdrawal restart fixtures missing");
+            if (saved == null || saved.size() != 10) throw new IllegalStateException("Withdrawal restart fixtures missing");
             CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
             for (Map<String, Object> fixture : saved) {
                 if (!Boolean.TRUE.equals(fixture.get("cancelled"))) continue;

@@ -260,7 +260,10 @@ public class SuperheatedFurnace extends NonHopperableBlock {
         Item[] created = new Item[1];
         boolean interrupted = false;
         try {
-            block.getWorld().dropItemNaturally(block.getLocation(), expected.clone(), entity -> created[0] = entity);
+            // Paper randomizes each horizontal coordinate by +/- 0.25. Center
+            // the origin so a chunk-edge block cannot spawn into an unloaded neighbor.
+            block.getWorld().dropItemNaturally(block.getLocation().add(0.5, 0.5, 0.5),
+                    expected.clone(), entity -> created[0] = entity);
         } catch (RuntimeException failure) {
             interrupted = true;
             Bukkit.getLogger().log(Level.WARNING, "Foundry dust spawn interrupted at " + block.getLocation(), failure);
