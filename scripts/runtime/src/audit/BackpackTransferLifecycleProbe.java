@@ -1326,9 +1326,11 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                     int slot = source.equals("output") ? 25 : source.equals("input") ? 20 : -1;
                     barrel.setStored(block, mixed ? 13 : slot < 0 ? total : 0);
                     menu.replaceExistingItem(31, Utils.keyItem(template));
-                    ItemStack stack = template.clone();
-                    stack.setAmount(total);
-                    if (slot >= 0) menu.replaceExistingItem(slot, stack.clone());
+                    if (slot >= 0) {
+                        ItemStack stack = template.clone();
+                        stack.setAmount(total);
+                        menu.replaceExistingItem(slot, stack);
+                    }
                     if (mixed) {
                         ItemStack input = template.clone();
                         input.setAmount(7);
@@ -1385,7 +1387,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                         long live = attempts.stream().filter(e -> e.isValid() && !e.isDead())
                                 .mapToLong(e -> e.getItemStack().getAmount()).sum();
                         ItemStack remaining = slot < 0 ? null : menu.getItemInSlot(slot);
-                        long retained = mixed ? barrel.visibleContents(block).amount()
+                        int retained = mixed ? Math.toIntExact(barrel.visibleContents(block).amount())
                                 : slot < 0 ? barrel.getStored(block)
                                 : remaining == null || remaining.getType().isAir() ? 0 : remaining.getAmount();
                         int expectedLive = mixed ? 7 : reject
