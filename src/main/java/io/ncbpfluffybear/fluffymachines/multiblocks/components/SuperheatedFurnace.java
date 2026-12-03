@@ -283,6 +283,10 @@ public class SuperheatedFurnace extends NonHopperableBlock {
             SlimefunItem sfItem = SlimefunItem.getByItem(inputItem);
             int stored = Integer.parseInt(StorageCacheUtils.getData(b.getLocation(), "stored"));
 
+            if (!SuperheatedFurnaceCapacity.canAccept(stored, amount, MAX_STORAGE)) {
+                return;
+            }
+
             if (type == null) {
 
                 if (sfItem != null) {
@@ -324,8 +328,7 @@ public class SuperheatedFurnace extends NonHopperableBlock {
                 if (sfItem != null && ((sfItem.getId().equals(type + "_DUST") || sfItem.getId().equals(type + "_INGOT"))
                     || (type.equals("GOLD") && sfItem.getId().equals(SlimefunItems.GOLD_4K.getItemId())))
                     || (type.equals("IRON") && inputItem.getType() == Material.IRON_INGOT
-                    && inputItem.getItemMeta().equals(new ItemStack(Material.IRON_INGOT).getItemMeta()))
-                    && stored + amount < MAX_STORAGE) {
+                    && inputItem.getItemMeta().equals(new ItemStack(Material.IRON_INGOT).getItemMeta()))) {
                     inv.consumeItem(INPUT_SLOT, amount);
                     addDust(b, amount);
                 }

@@ -1,0 +1,12 @@
+name: FluffyFurnaceProbe
+version: '1.0.0'
+main: audit.SuperheatedFurnaceCapacityProbe
+api-version: '1.21.11'
+depend: [Slimefun, FluffyMachines]
+commands:
+  fluffyfurnaceprobe:
+    description: Disposable native furnace capacity regression helper
+    permission: fluffyfurnaceprobe.run
+permissions:
+  fluffyfurnaceprobe.run:
+    default: op
