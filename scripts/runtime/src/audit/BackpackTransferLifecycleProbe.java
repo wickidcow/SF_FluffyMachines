@@ -117,6 +117,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
         // Native barrel visuals are ticked manually too; ambient ticks would invalidate
         // the exact 20-tick deadline observations below.
         Slimefun.getTickerTask().pauseItemTicker("SMALL_FLUFFY_BARREL");
+        Slimefun.getTickerTask().pauseItemTicker("SUPERHEATED_FURNACE");
         CompletableFuture<Void> phase = args[0].equals("run") ? runChecks() : readChecks();
         phase.whenComplete((ignored, failure) -> owner(() -> {
             for (Gate gate : gates) gate.release.complete(null);
@@ -319,10 +320,201 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
     /**
      * Paper's documented replacement for deprecated ItemStack.setType is
      * withType + setting the returned stack in its destination inventory.
-     * This standalone fixture exercises both the actual old Foundry helper
-     * and the replacement's native ItemMeta/PDC invariants before any gameplay
-     * migration. A separate future fixture must test PlayerInventory writes.
+     * Exercise the detached production helper, its exact historical native
+     * metadata oracle, and actual ignition with native physical hand storage.
      */
+    /** Actual registered ignition with supported synchronous spawn callbacks and native physical hand storage. */
+    private CompletableFuture<Check> foundryNativeIgnitionTransaction() {
+        return owner(() -> {
+            Check check = new Check();
+            SlimefunItem registered = SlimefunItem.getById("FOUNDRY");
+            if (!(registered instanceof io.ncbpfluffybear.fluffymachines.multiblocks.Foundry foundry))
+                throw new IllegalStateException("Registered production Foundry missing");
+            SlimefunItem furnaceItem = SlimefunItem.getById("SUPERHEATED_FURNACE");
+            if (furnaceItem == null) throw new IllegalStateException("Superheated Furnace missing");
+            List<Map<String, Object>> observations = new ArrayList<>();
+            for (String mode : List.of("accepted", "cancelled", "replace_furnace", "replace_hand", "reentrant")) {
+                fixtureNumber++;
+                Location location = new Location(world, 4096 + fixtureNumber * 128, 64, 4096);
+                Chunk chunk = holdChunk(location);
+                blocks.getChunkData(chunk);
+                Block block = location.getBlock();
+                block.setType(Material.BLAST_FURNACE, false);
+                for (int direction : new int[] {-1, 1}) for (int y = 0; y >= -2; y--)
+                    block.getRelative(direction, y, 0).setType(Material.NETHERITE_BLOCK, false);
+                block.getRelative(0, -1, 0).setType(Material.GLASS, false);
+                block.getRelative(0, -2, 0).setType(Material.CAULDRON, false);
+                SlimefunBlockData data = blocks.createBlock(location, furnaceItem.getId());
+                BlockMenu menu = data.getBlockMenu();
+                if (!data.isDataLoaded() || menu == null) throw new IllegalStateException("Native Foundry menu missing");
+                data.setData("accessible", "true");
+                data.setData("stored", "0");
+                org.bukkit.block.Furnace beforeFurnace = (org.bukkit.block.Furnace) block.getState();
+                beforeFurnace.setBurnTime((short) 0);
+                beforeFurnace.update(true, false);
+                ItemStack original = rich(Material.LAVA_BUCKET, 1, "foundry-ignition-" + mode);
+                NamespacedKey ownerKey = new NamespacedKey(this, "foundry_owner");
+                var originalMeta = original.getItemMeta();
+                originalMeta.getPersistentDataContainer().set(ownerKey, PersistentDataType.STRING, "original-owner");
+                original.setItemMeta(originalMeta);
+                Slimefun.getItemDataService().setItemData(original, "REINFORCED_PLATE");
+                ItemStack unrelated = rich(Material.EMERALD, 7, "foundry-unselected-" + mode);
+                org.bukkit.inventory.Inventory handStorage = Bukkit.createInventory(null, 54);
+                handStorage.setItem(0, original.clone());
+                handStorage.setItem(8, unrelated.clone());
+                List<String> inventoryBefore = encodeItems(handStorage.getContents());
+                List<String> menuBefore = encodeItems(menu.getContents());
+                List<String> messages = new ArrayList<>();
+                org.bukkit.inventory.PlayerInventory inventory =
+                    (org.bukkit.inventory.PlayerInventory) java.lang.reflect.Proxy.newProxyInstance(
+                        org.bukkit.inventory.PlayerInventory.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.inventory.PlayerInventory.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getItemInMainHand" -> handStorage.getItem(0);
+                            case "setItemInMainHand" -> { handStorage.setItem(0, (ItemStack) args[0]); yield null; }
+                            case "getItemInOffHand" -> handStorage.getItem(40);
+                            case "setItemInOffHand" -> { handStorage.setItem(40, (ItemStack) args[0]); yield null; }
+                            case "getHeldItemSlot" -> 0;
+                            case "getItem" -> handStorage.getItem((Integer) args[0]);
+                            case "setItem" -> { handStorage.setItem((Integer) args[0], (ItemStack) args[1]); yield null; }
+                            case "getContents" -> handStorage.getContents();
+                            case "getStorageContents" -> Arrays.copyOf(handStorage.getContents(), 36);
+                            default -> throw new UnsupportedOperationException("Unexpected native hand bridge method: " + method.getName());
+                        });
+                org.bukkit.entity.Player player = (org.bukkit.entity.Player)
+                    java.lang.reflect.Proxy.newProxyInstance(org.bukkit.entity.Player.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.entity.Player.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getInventory" -> inventory;
+                            case "getWorld" -> world;
+                            case "getLocation" -> location.clone().add(0.5, 0, 1.5);
+                            case "getName" -> "FoundryNativeFixture";
+                            case "sendMessage" -> { messages.add(Arrays.toString(args)); yield null; }
+                            default -> throw new UnsupportedOperationException("Unexpected native player bridge method: " + method.getName());
+                        });
+                // This live foreign entity is never part of the attempted ignition.
+                org.bukkit.entity.ArmorStand foreign = world.spawn(location.clone().add(2, 0, 0),
+                        org.bukkit.entity.ArmorStand.class, stand -> {
+                            stand.setGravity(false);
+                            stand.customName(Component.text("foundry-foreign-sentinel"));
+                        });
+                List<org.bukkit.entity.ArmorStand> attempts = new ArrayList<>();
+                Set<java.util.UUID> seen = new java.util.HashSet<>();
+                Map<String, Integer> eventTypes = new LinkedHashMap<>();
+                var entered = new java.util.concurrent.atomic.AtomicBoolean();
+                var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+                var afterCallback = new java.util.concurrent.atomic.AtomicReference<List<String>>();
+                org.bukkit.event.Listener listener = new org.bukkit.event.Listener() {};
+                org.bukkit.plugin.EventExecutor executor = (ignored, event) -> {
+                    if (!(event instanceof org.bukkit.event.entity.EntitySpawnEvent spawn)
+                            || !(spawn.getEntity() instanceof org.bukkit.entity.ArmorStand stand)
+                            || stand.getWorld() != world || stand.getLocation().distanceSquared(location) > 16) return;
+                    eventTypes.merge(event.getClass().getSimpleName(), 1, Integer::sum);
+                    if (!seen.add(stand.getUniqueId())) return;
+                    attempts.add(stand);
+                    switch (mode) {
+                        case "cancelled" -> { spawn.setCancelled(true); cancelled.set(true); }
+                        case "replace_furnace" -> block.setType(Material.STONE, false);
+                        case "replace_hand" -> {
+                            handStorage.setItem(40, handStorage.getItem(0));
+                            handStorage.setItem(0, rich(Material.DIAMOND, 3, "foreign-hand-owner"));
+                            afterCallback.set(encodeItems(handStorage.getContents()));
+                        }
+                        case "reentrant" -> { if (entered.compareAndSet(false, true)) foundry.onInteract(player, block); }
+                        default -> { }
+                    }
+                };
+                getServer().getPluginManager().registerEvent(org.bukkit.event.entity.EntitySpawnEvent.class,
+                        listener, org.bukkit.event.EventPriority.HIGHEST, executor, this, false);
+                getServer().getPluginManager().registerEvent(org.bukkit.event.entity.CreatureSpawnEvent.class,
+                        listener, org.bukkit.event.EventPriority.HIGHEST, executor, this, false);
+                Throwable failure = null;
+                try {
+                    foundry.onInteract(player, block);
+                } catch (Throwable problem) {
+                    failure = problem;
+                } finally {
+                    org.bukkit.event.HandlerList.unregisterAll(listener);
+                }
+                ItemStack hand = handStorage.getItem(0);
+                String ignited = data.getData("ignited");
+                String standId = data.getData("stand");
+                org.bukkit.entity.Entity recorded = standId == null ? null : Bukkit.getEntity(java.util.UUID.fromString(standId));
+                int burn = block.getState() instanceof org.bukkit.block.Furnace furnace ? furnace.getBurnTime() : -1;
+                boolean functional = "true".equals(ignited) && block.getType() == Material.BLAST_FURNACE && burn > 0;
+                long live = attempts.stream().filter(entity -> entity.isValid() && !entity.isDead()).count();
+                boolean expectedSuccess = mode.equals("accepted") || mode.equals("cancelled") || mode.equals("reentrant");
+                check.that(failure == null, mode + ": production invocation completes without an exception");
+                check.that(attempts.size() == 1, mode + ": exactly one actual native ArmorStand spawn attempt");
+                check.that(foreign.isValid() && !foreign.isDead()
+                                && Component.text("foundry-foreign-sentinel").equals(foreign.customName()),
+                        mode + ": nearby foreign entity is preserved exactly");
+                check.that(Arrays.equals(unrelated.serializeAsBytes(), handStorage.getItem(8).serializeAsBytes()),
+                        mode + ": unrelated native inventory slot remains byte-exact");
+                check.that(menuBefore.equals(encodeItems(menu.getContents())), mode + ": physical Foundry machine menu unchanged");
+                List<String> expectedInventory = new ArrayList<>(inventoryBefore);
+                if (expectedSuccess) {
+                    expectedInventory.set(0, Base64.getEncoder().encodeToString(original.withType(Material.BUCKET).serializeAsBytes()));
+                    check.that(functional && burn == (short) 1000000,
+                            mode + ": functional furnace is ignited with the historical burn time");
+                    check.that(expectedInventory.equals(encodeItems(handStorage.getContents())),
+                            mode + ": exactly one metadata-exact fuel conversion; every other native slot is byte-exact");
+                    if (mode.equals("cancelled")) {
+                        check.that(cancelled.get() && live == 0 && (recorded == null || !recorded.isValid()),
+                                "cancelled: optional cosmetic rejection preserves functional ignition without a live decoration");
+                    } else {
+                        check.that(live == 1 && recorded == attempts.getFirst() && recorded.isValid(),
+                                mode + ": exactly the attempted live stand is recorded by the working furnace");
+                    }
+                } else {
+                    if (mode.equals("replace_hand")) {
+                        expectedInventory = afterCallback.get();
+                        check.that(expectedInventory != null && expectedInventory.equals(encodeItems(handStorage.getContents())),
+                                "changed hand: exact post-listener inventory is untouched, including original lava now in offhand");
+                        check.that(Arrays.equals(original.serializeAsBytes(), handStorage.getItem(40).serializeAsBytes())
+                                        && handStorage.getItem(0).getType() == Material.DIAMOND && handStorage.getItem(0).getAmount() == 3,
+                                "changed hand: original owned lava and foreign replacement both survive byte-exact");
+                        check.that(block.getType() == Material.BLAST_FURNACE && burn == 0,
+                                "changed hand: original furnace remains unignited with no fuel spent");
+                    } else {
+                        check.that(block.getType() == Material.STONE && inventoryBefore.equals(encodeItems(handStorage.getContents())),
+                                "changed furnace: foreign block and complete original hand inventory are preserved");
+                    }
+                    check.that(!functional && live == 0 && standId == null && ignited == null,
+                            mode + ": aborted ignition has no false record and no attempt-owned orphan");
+                }
+                if (mode.equals("reentrant")) {
+                    check.that(entered.get() && attempts.size() == 1 && live == 1,
+                            "reentrant: actual nested onInteract cannot create a second stand or consume fuel twice");
+                }
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("mode", mode); row.put("failure", failure == null ? null : failure.toString());
+                row.put("x", location.getBlockX()); row.put("y", location.getBlockY()); row.put("z", location.getBlockZ());
+                row.put("expected_success", expectedSuccess); row.put("expected_inventory", expectedInventory);
+                row.put("foreign_id", foreign.getUniqueId().toString());
+                row.put("attempt_ids", attempts.stream().map(entity -> entity.getUniqueId().toString()).toList());
+                row.put("functional_ignition", functional); row.put("hand_type", hand == null ? null : hand.getType().name());
+                row.put("hand_amount", hand == null ? 0 : hand.getAmount());
+                row.put("inventory_before", inventoryBefore); row.put("inventory_after", encodeItems(handStorage.getContents()));
+                row.put("original", Base64.getEncoder().encodeToString(original.serializeAsBytes()));
+                row.put("expected_bucket", Base64.getEncoder().encodeToString(original.withType(Material.BUCKET).serializeAsBytes()));
+                row.put("ignited", ignited); row.put("stand_id", standId); row.put("recorded_stand_live", recorded != null && recorded.isValid() && !recorded.isDead());
+                row.put("attempts", attempts.size()); row.put("live_stands", live); row.put("events", eventTypes);
+                row.put("cancelled", cancelled.get()); row.put("burn_time", burn); row.put("furnace_type", block.getType().name()); row.put("messages", messages);
+                observations.add(row);
+                check.note(mode + " functional=" + functional + " hand=" + (hand == null ? "empty" : hand.getType() + "x" + hand.getAmount())
+                        + " burn=" + burn + " ignited=" + ignited + " stand=" + standId + " attempts=" + attempts.size()
+                        + " live=" + live + " cancelled=" + cancelled.get() + " failure=" + failure + " events=" + eventTypes);
+                // Keep real world/Slimefun state for the separate-JVM read phase.
+                // The synthetic native inventory is recorded as exact bytes only;
+                // it is not represented as a connected player's saved inventory.
+            }
+            writeJson(getDataFolder().toPath().resolve("foundry-ignition-restart-fixtures.json"), observations);
+            check.note("Actual production onInteract uses native CraftInventory-backed hand storage via a synthetic Player bridge. Separate-JVM checks cover world/data/entity persistence; no connected-player, permission-routing, or Folia claim.");
+            return check;
+        });
+    }
+
     private CompletableFuture<Check> foundryNativeBucketMetadata() {
         return owner(() -> {
             Check check = new Check();
@@ -365,42 +557,33 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             try {
                 Class<?> foundry = Class.forName(
                     "io.ncbpfluffybear.fluffymachines.multiblocks.Foundry");
-                Method consume = foundry.getDeclaredMethod("consumeLavaBucketInPlace", ItemStack.class);
-                consume.setAccessible(true);
-                ItemStack actual = nativeCopy(before);
-                check.that(Boolean.TRUE.equals(consume.invoke(null, actual))
-                        && actual.getType() == Material.BUCKET && actual.getAmount() == 1,
-                        "Registered Foundry legacy bridge changes the original lava-bucket stack");
-                check.that(Boolean.FALSE.equals(consume.invoke(null, actual)),
-                        "Legacy bridge does not consume a bucket twice");
-                check.that(actual.getType() == Material.BUCKET && actual.getAmount() == 1,
-                        "Legacy bridge retains its in-place material and quantity after repeat");
-                // Baseline the REAL deprecated mutation as well as the candidate.
-                // An identity-safe replacement must not claim parity without
-                // comparing the current in-place behavior on native Paper.
-                var actualMeta = actual.getItemMeta();
-                check.that(java.util.Objects.equals(before.getItemMeta().displayName(), actualMeta.displayName())
-                        && java.util.Objects.equals(before.getItemMeta().lore(), actualMeta.lore()),
-                        "Existing Foundry mutation retains exact Adventure name and lore");
-                check.that("owner-A".equals(actualMeta.getPersistentDataContainer()
-                        .get(ownerKey, PersistentDataType.STRING))
-                        && "foundry-lava".equals(actualMeta.getPersistentDataContainer()
-                        .get(markerKey, PersistentDataType.STRING))
-                        && Long.valueOf(9_007_199_254_741_111L).equals(actualMeta
-                        .getPersistentDataContainer().get(wideKey, PersistentDataType.LONG)),
-                        "Existing Foundry mutation retains typed owner, string and long PDC");
-                check.that("REINFORCED_PLATE".equals(Slimefun.getItemDataService()
-                        .getItemData(actualMeta).orElse(null)),
-                        "Existing Foundry mutation retains the exact Slimefun PDC ID");
+                Method convert = foundry.getDeclaredMethod("emptyBucket", ItemStack.class);
+                convert.setAccessible(true);
+                ItemStack source = nativeCopy(before);
+                ItemStack actual = (ItemStack) convert.invoke(null, source);
+                check.that(actual != source && actual.getType() == Material.BUCKET && actual.getAmount() == 1,
+                        "Registered Foundry prepares a detached bucket with the exact original amount");
+                check.that(Arrays.equals(before.serializeAsBytes(), source.serializeAsBytes()),
+                        "Production preparation leaves every native source byte unchanged");
+                check.that(Arrays.equals(candidate.serializeAsBytes(), actual.serializeAsBytes()),
+                        "Production bucket retains exact Adventure components and all typed owner/Slimefun PDC");
+                check.that(convert.invoke(null, actual) == null && convert.invoke(null, (Object) null) == null,
+                        "Production preparation refuses non-lava and missing fuel without mutation");
+                ItemStack oldMutationOracle = nativeCopy(before);
+                oldMutationOracle.setType(Material.BUCKET);
+                check.that(Arrays.equals(oldMutationOracle.serializeAsBytes(), actual.serializeAsBytes()),
+                        "Detached production result is byte-identical to the historical native mutation oracle");
                 check.item(actual, nativeCopy(actual),
-                        "Existing Foundry bucket metadata survives native serialization");
+                        "Production bucket metadata survives native serialization");
             } catch (ReflectiveOperationException ex) {
                 throw new IllegalStateException("Production Foundry bucket helper unavailable", ex);
             }
-            check.note("This tests detached Paper stacks, not actual PlayerInventory writes or "
-                    + "atomicity if a later Foundry animation fails.");
             return check;
-        });
+        }).thenCompose(check -> foundryNativeIgnitionTransaction().thenApply(ignition -> {
+            check.assertions.addAll(ignition.assertions);
+            check.notes.addAll(ignition.notes);
+            return check;
+        }));
     }
 
     /**
@@ -2779,6 +2962,73 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
         return chunk;
     }
 
+    /** Independently reopen the actual furnace blocks, Slimefun records and decoration UUIDs. */
+    private CompletableFuture<Void> readFoundryIgnition() {
+        final List<Map<String, Object>> fixtures;
+        try {
+            Type type = new TypeToken<List<Map<String, Object>>>() {}.getType();
+            fixtures = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                    .resolve("foundry-ignition-restart-fixtures.json")), type);
+        } catch (Exception failure) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Missing Foundry ignition restart fixtures", failure));
+        }
+        if (fixtures == null || fixtures.size() != 5) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Expected all five Foundry ignition controls"));
+        }
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        for (Map<String, Object> fixture : fixtures) {
+            chain = chain.thenCompose(v -> ownerCompose(() -> {
+                Location location = new Location(world, ((Number) fixture.get("x")).intValue(),
+                        ((Number) fixture.get("y")).intValue(), ((Number) fixture.get("z")).intValue());
+                Chunk chunk = holdChunk(location);
+                blocks.getChunkData(chunk);
+                SlimefunBlockData data = blocks.getBlockData(location);
+                if (data == null) throw new IllegalStateException("Foundry Slimefun record missing after restart");
+                return waitUntil(() -> data.isDataLoaded() && data.getBlockMenu() != null, 200).thenCompose(w -> owner(() -> {
+                    Check check = new Check();
+                    String mode = (String) fixture.get("mode");
+                    boolean expectedSuccess = Boolean.TRUE.equals(fixture.get("expected_success"));
+                    Block block = location.getBlock();
+                    String standId = data.getData("stand");
+                    check.that("SUPERHEATED_FURNACE".equals(data.getSfId()) && "true".equals(data.getData("accessible")),
+                            mode + ": original registered furnace identity and access state survive restart");
+                    check.that(block.getType().name().equals(fixture.get("furnace_type")),
+                            mode + ": exact successful or callback-owned block type survives restart");
+                    check.that(java.util.Objects.equals(fixture.get("stand_id"), standId)
+                                    && java.util.Objects.equals(fixture.get("ignited"), data.getData("ignited")),
+                            mode + ": ignition state and exact saved decoration identifier survive restart");
+                    org.bukkit.entity.Entity foreign = Bukkit.getEntity(java.util.UUID.fromString((String) fixture.get("foreign_id")));
+                    check.that(foreign instanceof org.bukkit.entity.ArmorStand && foreign.isValid()
+                                    && Component.text("foundry-foreign-sentinel").equals(foreign.customName()),
+                            mode + ": unrelated native entity survives save and restart");
+                    for (Object id : (List<?>) fixture.get("attempt_ids")) {
+                        org.bukkit.entity.Entity attempt = Bukkit.getEntity(java.util.UUID.fromString((String) id));
+                        boolean shouldExist = expectedSuccess && !mode.equals("cancelled");
+                        check.that(shouldExist ? attempt instanceof org.bukkit.entity.ArmorStand && attempt.isValid()
+                                        && id.equals(standId) : attempt == null || !attempt.isValid(),
+                                mode + ": only successful attempt-owned decoration persists; aborted/cancelled attempts never resurrect");
+                    }
+                    if (expectedSuccess) {
+                        check.that("true".equals(data.getData("ignited")) && block.getState() instanceof org.bukkit.block.Furnace furnace
+                                        && furnace.getBurnTime() > 0 && furnace.getBurnTime() <= (short) 1000000,
+                                mode + ": functional ignition and positive remaining burn persist across a fresh JVM");
+                    } else {
+                        check.that(data.getData("ignited") == null && standId == null,
+                                mode + ": failed attempt never becomes an ignited furnace on restart");
+                        if (block.getState() instanceof org.bukkit.block.Furnace furnace)
+                            check.that(furnace.getBurnTime() == 0, mode + ": aborted furnace retains zero burn");
+                    }
+                    check.that(fixture.get("expected_inventory").equals(fixture.get("inventory_after")),
+                            mode + ": retained native byte receipt matches the exact seed hand conservation contract");
+                    check.note("Inventory receipt is a synthetic native-storage fixture, not persisted connected-player inventory.");
+                    results.add(check.result("restart-foundry-ignition-" + mode));
+                    return (Void) null;
+                }));
+            }));
+        }
+        return chain;
+    }
+
     private CompletableFuture<Void> readChecks() {
         Type type = new TypeToken<List<Map<String, Object>>>() {}.getType();
         final List<Map<String, Object>> fixtures;
@@ -2822,6 +3072,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                     }));
         }
         chain = chain.thenCompose(v -> readVirtualBarrelPhysicalTransfers());
+        chain = chain.thenCompose(v -> readFoundryIgnition());
         // Require the synthetic invalid-reserve Doctor fixture to remain intact
         // in a newly started Paper JVM, then repeat the real repair operation.
         // Neither an empty display nor a successful restart proves a zero reserve.

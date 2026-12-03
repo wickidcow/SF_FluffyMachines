@@ -60,6 +60,8 @@ EXPECTED_RESTART_CASES = {f"restart-{identity}-BACKPACK_{machine}"
     for kind in ("registration", "deposit", "withdrawal")
     for variant in ("same_owner_noop", "different_owner_noop", "same_owner_consume", "different_owner_consume")
 }
+EXPECTED_RESTART_CASES |= {f"restart-foundry-ignition-{mode}"
+                           for mode in ("accepted", "cancelled", "replace_furnace", "replace_hand", "reentrant")}
 
 
 def inspect_log(path: Path) -> dict:
