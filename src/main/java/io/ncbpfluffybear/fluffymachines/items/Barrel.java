@@ -23,6 +23,8 @@ import me.mrCookieSlime.Slimefun.api.inventory.BlockMenu;
 import me.mrCookieSlime.Slimefun.api.inventory.BlockMenuPreset;
 import me.mrCookieSlime.Slimefun.api.inventory.DirtyChestMenu;
 import me.mrCookieSlime.Slimefun.api.item_transport.ItemTransportFlow;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.inventory.meta.ItemMeta;
 import net.kyori.adventure.text.Component;
@@ -42,6 +44,9 @@ import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 /**
  * A Remake of Barrels by John000708
@@ -64,6 +69,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
     private final int TRASH_TOGGLE_SLOT = 37;
 
     private final int OVERFLOW_AMOUNT = 3240;
+    private final Set<Location> singleWithdrawals = ConcurrentHashMap.newKeySet();
     public static final DecimalFormat STORAGE_INDICATOR_FORMAT = new DecimalFormat("###,###.####",
         DecimalFormatSymbols.getInstance(Locale.ROOT));
     private final ItemStack HOLOGRAM_OFF_ITEM = new CustomItemStack(Material.QUARTZ_SLAB, "&3Hologram &c(Disabled)");
@@ -130,6 +136,10 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
             @Override
             public void onPlayerBreak(@Nonnull BlockBreakEvent e, @Nonnull ItemStack item, @Nonnull List<ItemStack> drops) {
                 Block b = e.getBlock();
+                if (singleWithdrawals.contains(b.getLocation())) {
+                    e.setCancelled(true);
+                    return;
+                }
                 Player p = e.getPlayer();
                 BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
                 int capacity = getCapacity(b);
@@ -323,6 +333,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         BarrelDisplayManager.initialize();
     }
     protected void tick(Block b) {
+        if (singleWithdrawals.contains(b.getLocation())) return;
         BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
         int capacity = getCapacity(b);
         if (inv == null) return;
@@ -780,6 +791,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         StorageCacheUtils.getMenu(b.getLocation()).replaceExistingItem(slot, displayItem);
     }
     public void insertAll(Player p, BlockMenu menu, Block b) {
+        if (singleWithdrawals.contains(b.getLocation())) return;
         if (!syncRegistration(menu, b, getCapacity(b))) return;
         ItemStack storedItem = Utils.unKeyItem(menu.getItemInSlot(DISPLAY_SLOT));
         PlayerInventory inv = p.getInventory();
@@ -802,6 +814,8 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
     }
 
     public void extract(Player p, BlockMenu menu, Block b, ClickAction action) {
+        Location location = b.getLocation();
+        if (singleWithdrawals.contains(location)) return;
         if (!syncRegistration(menu, b, getCapacity(b))) return;
         ItemStack storedItem = getStoredItem(b);
         int capacity = getCapacity(b);
@@ -810,22 +824,29 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         int stored = getStored(b);
         // Extract single
         if (action.isRightClicked()) {
-            if (stored > 0) { // Extract from stored
-                Utils.giveOrDropItem(p, new CustomItemStack(storedItem));
-                setStored(b, --stored);
-                updateMenu(b, menu, false, capacity);
-                return;
-            } else {
-                for (int slot : OUTPUT_SLOTS) { // Extract from slot
-                    if (menu.getItemInSlot(slot) != null) {
-                        Utils.giveOrDropItem(p, new CustomItemStack(menu.getItemInSlot(slot), 1));
-                        menu.consumeItem(slot);
+            if (!singleWithdrawals.add(location)) return;
+            try {
+                if (stored > 0) {
+                    if (deliverSingle(p, storedItem)) {
+                        setStored(b, stored - 1);
                         updateMenu(b, menu, false, capacity);
+                    }
+                    return;
+                }
+                for (int slot : OUTPUT_SLOTS) {
+                    ItemStack buffered = menu.getItemInSlot(slot);
+                    if (isRealItem(buffered)) {
+                        if (deliverSingle(p, buffered)) {
+                            menu.consumeItem(slot);
+                            updateMenu(b, menu, false, capacity);
+                        }
                         return;
                     }
                 }
+                Utils.send(p, "&cThis Fluffy Barrel is empty!");
+            } finally {
+                singleWithdrawals.remove(location);
             }
-            Utils.send(p, "&cThis Fluffy Barrel is empty!");
             return;
         }
         if (storedItem.getType() == Material.BARRIER) {
@@ -870,6 +891,40 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         setStored(b, stored);
         updateMenu(b, menu, false, capacity);
     }
+    /**
+     * For a single item, a native inventory acceptance or a live, exact spawn
+     * is the delivery receipt. Keep the source untouched on a rejected drop.
+     * Capture before listeners run, so an interrupted or deferred spawn cannot
+     * leave an unaccounted attempt-owned entity behind.
+     */
+    private boolean deliverSingle(Player player, ItemStack source) {
+        ItemStack expected = source.clone();
+        expected.setAmount(1);
+        var leftovers = player.getInventory().addItem(expected.clone());
+        if (leftovers.isEmpty()) return true;
+
+        Location destination = player.getLocation();
+        if (!destination.getChunk().isEntitiesLoaded()) return false;
+        Item[] created = new Item[1];
+        try {
+            player.getWorld().dropItemNaturally(destination, expected.clone(), entity -> created[0] = entity);
+        } catch (RuntimeException failure) {
+            Bukkit.getLogger().log(Level.WARNING, "Barrel single withdrawal spawn interrupted at " + destination, failure);
+        }
+        Item entity = created[0];
+        if (entity == null) return false;
+        if (!entity.isValid() || entity.isDead()) {
+            entity.remove();
+            return false;
+        }
+        ItemStack actual = entity.getItemStack();
+        if (actual.getAmount() != 1 || !expected.isSimilar(actual)) {
+            entity.remove();
+            return false;
+        }
+        return true;
+    }
+
     public static String doubleRoundAndFade(double num) {
         // Using same format that is used on lore power
         String formattedString = STORAGE_INDICATOR_FORMAT.format(num);
