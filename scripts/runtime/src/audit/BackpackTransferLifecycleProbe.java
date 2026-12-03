@@ -1383,6 +1383,82 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             check.that(Arrays.stream(held).filter(java.util.Objects::nonNull)
                     .mapToLong(ItemStack::getAmount).sum() == 13L,
                     "all 13 second-only buffered items are conserved");
+            // Exercise the actual single-item withdrawal with a full inventory.
+            // The listener is restricted to this disposable fixture and removed
+            // in finally; it does not affect any other test or server operation.
+            org.bukkit.inventory.PlayerInventory fullInventory =
+                (org.bukkit.inventory.PlayerInventory) java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.inventory.PlayerInventory.class.getClassLoader(),
+                    new Class<?>[] {org.bukkit.inventory.PlayerInventory.class},
+                    (proxy, method, arguments) -> {
+                        if ("addItem".equals(method.getName())) {
+                            ItemStack[] offered = (ItemStack[]) arguments[0];
+                            java.util.HashMap<Integer, ItemStack> refused = new java.util.HashMap<>();
+                            for (int i = 0; i < offered.length; i++) refused.put(i, offered[i].clone());
+                            return refused;
+                        }
+                        throw new UnsupportedOperationException("Unexpected full inventory method: " + method.getName());
+                    });
+            org.bukkit.entity.Player fullPlayer = (org.bukkit.entity.Player)
+                java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.entity.Player.class.getClassLoader(),
+                    new Class<?>[] {org.bukkit.entity.Player.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "getInventory" -> fullInventory;
+                        case "getWorld" -> world;
+                        case "getLocation" -> loc.clone().add(0.5, 1, 0.5);
+                        case "sendMessage" -> null;
+                        default -> throw new UnsupportedOperationException(
+                                "Unexpected full player method: " + method.getName());
+                    });
+            var single = new me.mrCookieSlime.CSCoreLibPlugin.general.Inventory.ClickAction(true, false);
+            for (boolean reserve : new boolean[] {true, false}) {
+                for (boolean cancel : new boolean[] {false, true}) {
+                    barrel.setStored(block, reserve ? 13 : 0);
+                    menu.replaceExistingItem(31, Utils.keyItem(template));
+                    menu.replaceExistingItem(24, null);
+                    menu.replaceExistingItem(25, reserve ? null : second.clone());
+                    List<org.bukkit.entity.Item> spawned = new ArrayList<>();
+                    org.bukkit.event.Listener listener = new org.bukkit.event.Listener() {};
+                    getServer().getPluginManager().registerEvent(
+                            org.bukkit.event.entity.ItemSpawnEvent.class, listener,
+                            org.bukkit.event.EventPriority.HIGHEST, (ignored, event) -> {
+                                var spawn = (org.bukkit.event.entity.ItemSpawnEvent) event;
+                                Location at = spawn.getLocation();
+                                if (at.getWorld() != world || at.distanceSquared(loc) > 16) return;
+                                if (!template.isSimilar(spawn.getEntity().getItemStack())) return;
+                                spawned.add(spawn.getEntity());
+                                if (cancel) spawn.setCancelled(true);
+                            }, this, false);
+                    String label = (reserve ? "reserve" : "buffer") + (cancel ? " cancelled" : " accepted");
+                    try {
+                        barrel.extract(fullPlayer, menu, block, single);
+                        long live = spawned.stream().filter(e -> e.isValid() && !e.isDead())
+                                .mapToLong(e -> e.getItemStack().getAmount()).sum();
+                        int retained = reserve ? barrel.getStored(block)
+                                : menu.getItemInSlot(25) == null ? 0 : menu.getItemInSlot(25).getAmount();
+                        check.that(spawned.size() == 1, label + ": exactly one real spawn attempt");
+                        check.that(live == (cancel ? 0 : 1), label + ": only an accepted item is live");
+                        check.that(retained == (cancel ? 13 : 12), label + ": exact retained quantity");
+                        check.that(retained + live == 13, label + ": no loss or duplication");
+                        check.that(barrel.visibleContents(block).safe()
+                                && barrel.visibleContents(block).amount() == retained,
+                                label + ": authoritative visible count matches retained quantity");
+                        if (!reserve && retained > 0) {
+                            ItemStack expected = second.clone();
+                            expected.setAmount(retained);
+                            check.that(Arrays.equals(expected.serializeAsBytes(),
+                                    menu.getItemInSlot(25).serializeAsBytes()),
+                                    label + ": remaining physical output keeps exact native bytes");
+                        }
+                    } finally {
+                        org.bukkit.event.HandlerList.unregisterAll(listener);
+                        for (org.bukkit.entity.Item entity : spawned) {
+                            if (entity.isValid()) entity.remove();
+                        }
+                    }
+                }
+            }
             check.note("Real production Barrel.extract and BlockMenu on native Paper; "
                     + "player inventory is a minimal API test double, not a connected-player interaction.");
             return check;
