@@ -1304,8 +1304,12 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             }
             ItemStack template = sfMaterial.getItem().clone();
             template.setAmount(1);
-            for (String source : List.of("reserve", "output", "input", "partial-reserve")) {
+            for (String source : List.of("reserve", "output", "input", "partial-reserve", "mixed", "overflow")) {
                 for (String mode : List.of("accepted", "rejected", "transformed", "oversized", "reentrant")) {
+                    boolean mixed = source.equals("mixed");
+                    boolean overflow = source.equals("overflow");
+                    if (mixed && !mode.equals("rejected")) continue;
+                    if (overflow && !List.of("accepted", "rejected").contains(mode)) continue;
                     boolean reject = mode.equals("rejected") || mode.equals("transformed") || mode.equals("oversized");
                     String label = source + " " + mode;
                     fixtureNumber++;
@@ -1318,13 +1322,22 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                     BlockMenu menu = data.getBlockMenu();
                     if (menu == null || !data.isDataLoaded())
                         throw new IllegalStateException("Native break menu unavailable");
-                    int total = source.equals("partial-reserve") ? 70 : 13;
+                    int total = mixed ? 148 : overflow ? 3247 : source.equals("partial-reserve") ? 70 : 13;
                     int slot = source.equals("output") ? 25 : source.equals("input") ? 20 : -1;
-                    barrel.setStored(block, slot < 0 ? total : 0);
+                    barrel.setStored(block, mixed ? 13 : slot < 0 ? total : 0);
                     menu.replaceExistingItem(31, Utils.keyItem(template));
                     ItemStack stack = template.clone();
                     stack.setAmount(total);
                     if (slot >= 0) menu.replaceExistingItem(slot, stack.clone());
+                    if (mixed) {
+                        ItemStack input = template.clone();
+                        input.setAmount(7);
+                        ItemStack full = template.clone();
+                        full.setAmount(64);
+                        menu.replaceExistingItem(20, input);
+                        menu.replaceExistingItem(24, full.clone());
+                        menu.replaceExistingItem(25, full.clone());
+                    }
                     check.that(barrel.visibleContents(block).safe(), label + ": initial barrel is safe");
                     org.bukkit.entity.Player player = (org.bukkit.entity.Player)
                             java.lang.reflect.Proxy.newProxyInstance(
@@ -1341,6 +1354,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                                     });
                     List<org.bukkit.entity.Item> attempts = new ArrayList<>();
                     List<Boolean> nestedBreakCancelled = new ArrayList<>();
+                    boolean[] retrying = {false};
                     org.bukkit.event.Listener listener = new org.bukkit.event.Listener() {};
                     getServer().getPluginManager().registerEvent(
                             org.bukkit.event.entity.ItemSpawnEvent.class, listener,
@@ -1350,7 +1364,8 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                                 if (at.getWorld() != world || at.distanceSquared(loc) > 16
                                         || !template.isSimilar(spawn.getEntity().getItemStack())) return;
                                 attempts.add(spawn.getEntity());
-                                if (mode.equals("rejected") && (!source.equals("partial-reserve") || attempts.size() > 1)) {
+                                if (!retrying[0] && mode.equals("rejected")
+                                        && (!(source.equals("partial-reserve") || mixed) || attempts.size() > 1)) {
                                     spawn.setCancelled(true);
                                 } else if (mode.equals("transformed")) {
                                     spawn.getEntity().setItemStack(new ItemStack(Material.DIRT));
@@ -1370,11 +1385,12 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                         long live = attempts.stream().filter(e -> e.isValid() && !e.isDead())
                                 .mapToLong(e -> e.getItemStack().getAmount()).sum();
                         ItemStack remaining = slot < 0 ? null : menu.getItemInSlot(slot);
-                        int retained = slot < 0 ? barrel.getStored(block)
+                        long retained = mixed ? barrel.visibleContents(block).amount()
+                                : slot < 0 ? barrel.getStored(block)
                                 : remaining == null || remaining.getType().isAir() ? 0 : remaining.getAmount();
-                        int expectedLive = reject
+                        int expectedLive = mixed ? 7 : reject
                                 ? (source.equals("partial-reserve") && mode.equals("rejected") ? 64 : 0)
-                                : total;
+                                : overflow ? 3240 : total;
                         if (mode.equals("reentrant")) {
                             check.that(nestedBreakCancelled.equals(List.of(true)),
                                     label + ": direct nested break cancelled exactly once");
@@ -1383,7 +1399,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                         check.that(live == expectedLive, label + ": exact live delivery");
                         check.that(retained == total - expectedLive, label + ": exact retained quantity");
                         check.that(live + retained == total, label + ": conservation");
-                        check.that(event.isCancelled() == reject, label + ": retain block only on incomplete delivery");
+                        check.that(event.isCancelled() == (reject || overflow), label + ": retain block only on incomplete delivery");
                         for (org.bukkit.entity.Item entity : attempts) {
                             if (entity.isValid() && !entity.isDead()) {
                                 ItemStack expected = template.clone();
@@ -1397,6 +1413,46 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                             expected.setAmount(retained);
                             check.that(Arrays.equals(expected.serializeAsBytes(), remaining.serializeAsBytes()),
                                     label + ": exact retained physical bytes");
+                        }
+                        if (mixed) {
+                            ItemStack full = template.clone();
+                            full.setAmount(64);
+                            byte[] bytes = full.serializeAsBytes();
+                            check.that(menu.getItemInSlot(20) == null && barrel.getStored(block) == 13,
+                                    label + ": delivered input cleared, untouched reserve exact");
+                            check.that(menu.getItemInSlot(24) != null && Arrays.equals(bytes,
+                                    menu.getItemInSlot(24).serializeAsBytes())
+                                    && menu.getItemInSlot(25) != null && Arrays.equals(bytes,
+                                    menu.getItemInSlot(25).serializeAsBytes()),
+                                    label + ": rejected and unattempted outputs remain exact");
+                            writeJson(getDataFolder().toPath().resolve("barrel-single-mixed-break-restart.json"),
+                                    Map.of("x", loc.getBlockX(), "y", loc.getBlockY(), "z", loc.getBlockZ(),
+                                            "stored", 13, "total", 141,
+                                            "template", Base64.getEncoder().encodeToString(template.serializeAsBytes()),
+                                            "output", Base64.getEncoder().encodeToString(bytes)));
+                        }
+                        if ((source.equals("partial-reserve") && mode.equals("rejected"))
+                                || (overflow && mode.equals("accepted"))) {
+                            // Model collection of the confirmed first delivery before the player retries.
+                            for (org.bukkit.entity.Item entity : attempts) if (entity.isValid()) entity.remove();
+                            attempts.clear();
+                            retrying[0] = true;
+                            var retry = new org.bukkit.event.block.BlockBreakEvent(block, player);
+                            handler.onPlayerBreak(retry, sfBarrel.getItem().clone(), new ArrayList<>());
+                            long deliveredAgain = attempts.stream().filter(e -> e.isValid() && !e.isDead())
+                                    .mapToLong(e -> e.getItemStack().getAmount()).sum();
+                            check.that(!retry.isCancelled() && deliveredAgain == total - expectedLive,
+                                    label + ": retry delivers exactly the previously retained remainder");
+                            check.that(barrel.getStored(block) == 0 && barrel.visibleContents(block).amount() == 0,
+                                    label + ": retry leaves no duplicate reserve");
+                            for (org.bukkit.entity.Item entity : attempts) {
+                                if (entity.isValid() && !entity.isDead()) {
+                                    ItemStack exact = template.clone();
+                                    exact.setAmount(entity.getItemStack().getAmount());
+                                    check.that(Arrays.equals(exact.serializeAsBytes(),
+                                            entity.getItemStack().serializeAsBytes()), label + ": retry item bytes exact");
+                                }
+                            }
                         }
                     } finally {
                         org.bukkit.event.HandlerList.unregisterAll(listener);
@@ -2585,8 +2641,8 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             results.add(check.result("restart-watering-can-charge-parity"));
             return (Void) null;
         }));
-        // Mandatory reload of both cancelled withdrawals from actual persisted storage.
-        for (String label : List.of("reserve", "buffer")) {
+        // Mandatory reload of cancelled withdrawals and the partially delivered mixed-slot break.
+        for (String label : List.of("reserve", "buffer", "mixed-break")) {
             chain = chain.thenCompose(v -> {
                 final Map<String, Object> fixture;
                 try {
@@ -2634,7 +2690,14 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                                 check.that(barrel.visibleContents(block).safe()
                                         && barrel.visibleContents(block).amount() == total,
                                         "First actual ticker conserves cancelled withdrawal total");
-                                results.add(check.result("restart-barrel-single-" + label));
+                                if (label.equals("mixed-break")) {
+                                    check.that(menu.getItemInSlot(20) == null && menu.getItemInSlot(19) == null,
+                                            "Previously delivered physical input does not resurrect after restart");
+                                    check.that(barrel.getStored(block) == stored,
+                                            "Full output buffers leave exact reserve after first ticker");
+                                }
+                                results.add(check.result(label.equals("mixed-break")
+                                        ? "restart-barrel-mixed-break" : "restart-barrel-single-" + label));
                                 return (Void) null;
                             }));
                 });

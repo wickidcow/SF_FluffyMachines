@@ -53,7 +53,7 @@ EXPECTED_CASES = NEGATIVE_CONTROLS | ORDINARY_CONTROLS | {
     "watering-can-real-paper-sapling", "barrel-native-unsafe-state-reason",
     "barrel-doctor-invalid-count-preserved"}
 EXPECTED_RESTART_CASES = {f"restart-{identity}-BACKPACK_{machine}"
-                          for identity in ("pdc", "legacy") for machine in ("LOADER", "UNLOADER")} | {"restart-barrel-single-reserve", "restart-barrel-single-buffer", "restart-barrel-cargo-contents", "restart-barrel-real-cargo-network", "restart-dolly-locked-chest-state",
+                          for identity in ("pdc", "legacy") for machine in ("LOADER", "UNLOADER")} | {"restart-barrel-single-reserve", "restart-barrel-single-buffer", "restart-barrel-mixed-break", "restart-barrel-cargo-contents", "restart-barrel-real-cargo-network", "restart-dolly-locked-chest-state",
                                                                        "restart-barrel-historical-item-nonmerge",
                                                                        "restart-watering-can-charge-parity", "restart-barrel-doctor-invalid-count-preserved"}
 
