@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import me.mrCookieSlime.Slimefun.api.inventory.BlockMenu;
 import net.kyori.adventure.text.Component;
@@ -34,6 +36,17 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.NamespacedKey;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.entity.ItemSpawnEvent;
+import io.github.thebusybiscuit.slimefun4.core.handlers.BlockBreakHandler;
+import java.lang.reflect.Proxy;
+import java.util.UUID;
 
 /** Real registered production ticks and SQLite restart; no replacement furnace implementation. */
 public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
@@ -41,6 +54,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
     private static final int MAX = 138240;
     private final List<Map<String, Object>> results = new ArrayList<>();
     private final List<Map<String, Object>> fixtures = new ArrayList<>();
+    private final List<Map<String, Object>> withdrawals = new ArrayList<>();
     private final List<SlimefunBlockData> created = new ArrayList<>();
     private BlockDataController blocks;
     private World world;
@@ -156,8 +170,217 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                 throw new IllegalStateException("Registered input template changed: " + entry.getKey());
         }
         write("restart-fixtures.json", fixtures);
-        return CompletableFuture.allOf(created.stream().map(blocks::saveBlockInventoryAsync).toArray(CompletableFuture[]::new));
+        return CompletableFuture.allOf(created.stream().map(blocks::saveBlockInventoryAsync).toArray(CompletableFuture[]::new))
+                .thenCompose(ignored -> ownerCompose(this::runWithdrawalChecks));
     }
+
+    private CompletableFuture<Void> runWithdrawalChecks() {
+        if (!Files.exists(getDataFolder().toPath().resolve("withdrawal-checks.txt"))) {
+            return CompletableFuture.completedFuture(null);
+        }
+        List<WithdrawalSpec> specs = List.of(
+                new WithdrawalSpec("overflow-ordinary", 4000, "ordinary", 3240, true),
+                new WithdrawalSpec("overflow-cancelled", 4000, "cancel", 0, true),
+                new WithdrawalSpec("overflow-partial", 4000, "second-cancel", 64, true),
+                new WithdrawalSpec("overflow-reduced", 4000, "reduce", 32, true),
+                new WithdrawalSpec("overflow-transformed", 4000, "transform", 0, true),
+                new WithdrawalSpec("overflow-oversized", 4000, "oversize", 0, true),
+                new WithdrawalSpec("overflow-removed", 4000, "remove", 0, true),
+                new WithdrawalSpec("small-ordinary", 37, "ordinary", 37, false),
+                new WithdrawalSpec("small-cancelled", 37, "cancel", 0, true),
+                new WithdrawalSpec("overflow-opposite-corner", 4000, "ordinary", 3240, true),
+                new WithdrawalSpec("throw-before-first", 4000, "throw-before-first", 0, true),
+                new WithdrawalSpec("throw-after-first", 4000, "throw-after-first", 64, true),
+                new WithdrawalSpec("throw-before-second", 4000, "throw-before-second", 64, true),
+                new WithdrawalSpec("throw-after-second", 4000, "throw-after-second", 128, true));
+        // A real player breaking a block has an entity-loaded destination.
+        // A chunk ticket alone is not an entity-load barrier in this no-client fixture.
+        Chunk destination = world.getChunkAt(256, 256);
+        CompletableFuture<Void> chain = waitUntil(destination::isEntitiesLoaded, 200);
+        for (int index = 0; index < specs.size(); index++) {
+            final int x = index;
+            WithdrawalSpec spec = specs.get(index);
+            chain = chain.thenCompose(ignored -> ownerCompose(() -> withdrawalCase(spec, x)));
+        }
+        return chain;
+    }
+
+    private CompletableFuture<Void> withdrawalCase(WithdrawalSpec spec, int index) {
+        // Exercise both corners of the same entity-loaded chunk.
+        Location location = index == 9 ? new Location(world, 4111, 68, 4111)
+                : new Location(world, 4096 + index, 68, 4104);
+        location.getBlock().setType(furnace.getItem().getType(), false);
+        SlimefunBlockData data = blocks.createBlock(location, furnace.getId());
+        BlockMenu menu = data.getBlockMenu();
+        if (!data.isDataLoaded() || menu == null) throw new IllegalStateException("Withdrawal menu missing");
+        StorageCacheUtils.setData(location, "stored", Integer.toString(spec.stored()));
+        StorageCacheUtils.setData(location, "type", "COPPER");
+        if (spec.cancelled()) {
+            menu.replaceExistingItem(10, rich(new ItemStack(Material.DIAMOND, 3), spec.name()));
+            menu.replaceExistingItem(13, rich(new ItemStack(Material.EMERALD, 5), spec.name()));
+        }
+        String inputBefore = encode(menu.getItemInSlot(10));
+        String outputBefore = encode(menu.getItemInSlot(13));
+        String ingotBefore = encode(menu.getItemInSlot(16));
+        ItemStack dust = SlimefunItem.getById("COPPER_DUST").getItem().clone();
+        String templateBefore = encode(dust);
+        List<Item> attempted = new ArrayList<>();
+        Listener listener = new Listener() {
+            @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+            public void onSpawn(ItemSpawnEvent event) {
+                Item entity = event.getEntity();
+                if (entity.getWorld() != world || entity.getLocation().distanceSquared(location) > 9
+                        || !dust.isSimilar(entity.getItemStack())) return;
+                attempted.add(entity);
+                switch (spec.mode()) {
+                    case "cancel" -> event.setCancelled(true);
+                    case "second-cancel" -> { if (attempted.size() == 2) event.setCancelled(true); }
+                    case "reduce" -> { ItemStack changed = entity.getItemStack().clone(); changed.setAmount(32); entity.setItemStack(changed); }
+                    case "transform" -> entity.setItemStack(new ItemStack(Material.STICK, 1));
+                    case "oversize" -> { ItemStack changed = entity.getItemStack().clone(); changed.setAmount(65); entity.setItemStack(changed); }
+                    case "remove" -> entity.remove();
+                    default -> { }
+                }
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(listener, this);
+        UUID playerId = UUID.randomUUID();
+        Player player = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getNearbyEntities" -> new ArrayList<>(world.getNearbyEntities(location, 5, 5, 5));
+                    case "sendMessage" -> null;
+                    case "getName" -> "FurnaceProbe";
+                    case "getUniqueId" -> playerId;
+                    case "getWorld" -> world;
+                    case "getLocation" -> location.clone();
+                    case "getGameMode" -> org.bukkit.GameMode.SURVIVAL;
+                    case "toString" -> "FurnaceProbe";
+                    default -> throw new UnsupportedOperationException("Unexpected synthetic player call: " + method.getName());
+                });
+        BlockBreakEvent event = new BlockBreakEvent(location.getBlock(), player);
+        boolean injected = spec.mode().startsWith("throw-");
+        int[] spawnCalls = {0};
+        int[] faultReports = {0};
+        int[] returnedReserve = {-1};
+        try {
+            if (injected) {
+                // Invoke the exact private production reserve operation with an explicit
+                // faulting spawn boundary. No synthetic fault is installed in production,
+                // and these four cases are not represented as registered break-handler tests.
+                event.setCancelled(true);
+                RuntimeException fault = new IllegalStateException("isolated native spawn fault");
+                int failOn = spec.mode().endsWith("second") ? 2 : 1;
+                boolean before = spec.mode().startsWith("throw-before");
+                BiConsumer<ItemStack, Consumer<Item>> spawn = (stack, capture) -> {
+                    int call = ++spawnCalls[0];
+                    if (call == failOn && before) throw fault;
+                    world.dropItemNaturally(location.clone().add(0.5, 0.5, 0.5), stack, capture);
+                    if (call == failOn) throw fault;
+                };
+                Consumer<RuntimeException> report = failure -> {
+                    if (failure != fault) throw new IllegalStateException("Unexpected spawn exception", failure);
+                    faultReports[0]++;
+                };
+                try {
+                    var operation = SuperheatedFurnace.class.getDeclaredMethod("withdrawReserve",
+                            org.bukkit.block.Block.class, ItemStack.class, int.class, BiConsumer.class, Consumer.class);
+                    operation.setAccessible(true);
+                    returnedReserve[0] = (Integer) operation.invoke(furnace, location.getBlock(), dust,
+                            spec.stored(), spawn, report);
+                } catch (ReflectiveOperationException failure) {
+                    throw new IllegalStateException("Production reserve operation fault probe failed", failure);
+                }
+            } else if (!furnace.callItemHandler(BlockBreakHandler.class,
+                    handler -> handler.onPlayerBreak(event, new ItemStack(Material.AIR), new ArrayList<>()))) {
+                throw new IllegalStateException("Registered break handler missing");
+            }
+        } finally {
+            HandlerList.unregisterAll(listener);
+        }
+        List<Map<String, Object>> immediate = attempted.stream()
+                .map(entity -> Map.<String, Object>of("uuid", entity.getUniqueId().toString(),
+                        "valid", entity.isValid(), "dead", entity.isDead(),
+                        "amount", entity.getItemStack().getAmount(),
+                        "x", entity.getLocation().getX(), "z", entity.getLocation().getZ())).toList();
+        CompletableFuture<Void> delayed = new CompletableFuture<>();
+        Bukkit.getScheduler().runTaskLater(this, () -> delayed.complete(null), 5);
+        return delayed.thenCompose(ignored -> ownerCompose(() -> {
+            List<Item> live = world.getNearbyEntities(location, 3, 3, 3).stream()
+                    .filter(Item.class::isInstance).map(Item.class::cast).filter(Item::isValid).toList();
+            int amount = live.stream().filter(entity -> dust.isSimilar(entity.getItemStack()))
+                    .mapToInt(entity -> entity.getItemStack().getAmount()).sum();
+            long foreign = live.stream().filter(entity -> !dust.isSimilar(entity.getItemStack())).count();
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", spec.name()); row.put("initial", spec.stored());
+            row.put("stored_after", StorageCacheUtils.getData(location, "stored"));
+            row.put("live_dust", amount); row.put("foreign_entities", foreign);
+            row.put("attempts", attempted.size()); row.put("cancelled", event.isCancelled());
+            row.put("registered_handler", !injected);
+            row.put("spawn_calls", injected ? spawnCalls[0] : attempted.size());
+            row.put("fault_reports", faultReports[0]);
+            row.put("return_matches_record", !injected || Integer.toString(returnedReserve[0]).equals(row.get("stored_after")));
+            row.put("immediate_attempts", immediate);
+            row.put("quantity_conserved", spec.stored() == Integer.parseInt((String) row.get("stored_after")) + amount);
+            row.put("slots_retained", java.util.Objects.equals(inputBefore, encode(menu.getItemInSlot(10)))
+                    && java.util.Objects.equals(outputBefore, encode(menu.getItemInSlot(13)))
+                    && java.util.Objects.equals(ingotBefore, encode(menu.getItemInSlot(16))));
+            row.put("template_retained", templateBefore.equals(encode(SlimefunItem.getById("COPPER_DUST").getItem())));
+            row.put("record_retained", blocks.getBlockData(location) == data);
+            row.put("x", location.getBlockX()); row.put("y", location.getBlockY()); row.put("z", location.getBlockZ());
+            row.put("input", encode(menu.getItemInSlot(10))); row.put("output_a", encode(menu.getItemInSlot(13)));
+            row.put("output_b", encode(menu.getItemInSlot(16)));
+            row.put("type", StorageCacheUtils.getData(location, "type"));
+            row.put("passed", Integer.toString(spec.stored() - spec.delivered()).equals(row.get("stored_after"))
+                    && amount == spec.delivered() && foreign == 0 && event.isCancelled() == spec.cancelled()
+                    && Boolean.TRUE.equals(row.get("quantity_conserved"))
+                    && Boolean.TRUE.equals(row.get("slots_retained")) && Boolean.TRUE.equals(row.get("template_retained"))
+                    && Boolean.TRUE.equals(row.get("record_retained"))
+                    && Boolean.TRUE.equals(row.get("return_matches_record"))
+                    && (injected ? faultReports[0] == 1 : !attempted.isEmpty()));
+            withdrawals.add(row);
+            live.forEach(Item::remove);
+            return blocks.saveBlockInventoryAsync(data).thenRun(() -> {
+                write("withdrawal-fixtures.json", withdrawals);
+            });
+        }));
+    }
+
+    private CompletableFuture<Void> readWithdrawalChecks() {
+        if (!Files.exists(getDataFolder().toPath().resolve("withdrawal-checks.txt"))) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            List<Map<String, Object>> saved = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                    .resolve("withdrawal-fixtures.json")), new TypeToken<List<Map<String, Object>>>() {}.getType());
+            if (saved == null || saved.size() != 14) throw new IllegalStateException("Withdrawal restart fixtures missing");
+            CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+            for (Map<String, Object> fixture : saved) {
+                if (!Boolean.TRUE.equals(fixture.get("cancelled"))) continue;
+                chain = chain.thenCompose(ignored -> ownerCompose(() -> {
+                    Location location = new Location(world, ((Number) fixture.get("x")).intValue(),
+                            ((Number) fixture.get("y")).intValue(), ((Number) fixture.get("z")).intValue());
+                    SlimefunBlockData data = blocks.getBlockData(location);
+                    if (data == null) throw new IllegalStateException("Retained withdrawal record missing");
+                    if (!data.isDataLoaded()) blocks.loadBlockData(data);
+                    return waitUntil(() -> data.isDataLoaded() && data.getBlockMenu() != null, 100)
+                            .thenCompose(ready -> owner(() -> {
+                                BlockMenu menu = data.getBlockMenu();
+                                boolean retained = furnace.getId().equals(data.getSfId())
+                                        && java.util.Objects.equals(fixture.get("stored_after"), StorageCacheUtils.getData(location, "stored"))
+                                        && java.util.Objects.equals(fixture.get("type"), StorageCacheUtils.getData(location, "type"))
+                                        && java.util.Objects.equals(fixture.get("input"), encode(menu.getItemInSlot(10)))
+                                        && java.util.Objects.equals(fixture.get("output_a"), encode(menu.getItemInSlot(13)))
+                                        && java.util.Objects.equals(fixture.get("output_b"), encode(menu.getItemInSlot(16)));
+                                withdrawals.add(Map.of("name", fixture.get("name"), "passed", retained));
+                                return (Void) null;
+                            }));
+                }));
+            }
+            return chain;
+        } catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
+    }
+
+    private record WithdrawalSpec(String name, int stored, String mode, int delivered, boolean cancelled) {}
 
     private CompletableFuture<Void> readChecks() {
         try {
@@ -183,7 +406,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                             }));
                 }));
             }
-            return chain;
+            return chain.thenCompose(ignored -> ownerCompose(this::readWithdrawalChecks));
         } catch (Exception failure) { return CompletableFuture.failedFuture(failure); }
     }
 
@@ -231,7 +454,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         report.put("loaded_binaries", loadedBinaries);
         report.put("registered_ticker_present", furnace != null && furnace.getBlockTicker() != null);
         report.put("ticker_is_synchronized", furnace != null && furnace.getBlockTicker().isSynchronized());
-        report.put("cases", results); report.put("fatal", failure == null ? null : failure.toString());
+        report.put("cases", results); report.put("withdrawals", withdrawals); report.put("fatal", failure == null ? null : failure.toString());
         report.put("passed", failure == null && results.size() == 17
                 && results.stream().allMatch(row -> Boolean.TRUE.equals(row.get("passed"))));
         write(phase + "-result.json", report);
