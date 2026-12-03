@@ -1862,91 +1862,351 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
     }
 
     /**
-     * A virtual-item handler can replace a slot with a different rich identity
-     * while keeping the same Slimefun ID and quantity. This is not proof of any
-     * physical consumption, so the production barrel must NOT credit storage.
+     * Virtual consume hooks describe consumption, not physical storage movement.
+     * Prove the hook still operates through the real core menu, then require
+     * first registration, partial deposits and single buffered withdrawals to
+     * preserve exact physical item metadata without invoking that hook.
      */
     private CompletableFuture<Check> barrelNativeVirtualReplacement() {
         return owner(() -> {
             Check check = new Check();
-            fixtureNumber++;
-            Location location = new Location(world, 1536 + fixtureNumber * 128, 64, 1536);
-            Chunk chunk = holdChunk(location);
-            blocks.getChunkData(chunk);
+            List<Map<String, Object>> fixtures = new ArrayList<>();
             SlimefunItem sfBarrel = SlimefunItem.getById("SMALL_FLUFFY_BARREL");
             if (!(sfBarrel instanceof Barrel barrel)) {
-                throw new IllegalStateException("Native barrel virtual replacement fixture missing");
+                throw new IllegalStateException("Native virtual transfer barrel missing");
             }
-            Block block = location.getBlock();
-            block.setType(sfBarrel.getItem().getType(), false);
-            SlimefunBlockData data = blocks.createBlock(location, sfBarrel.getId());
-            BlockMenu menu = data.getBlockMenu();
-            if (menu == null || !data.isDataLoaded()) {
-                throw new IllegalStateException("Native virtual replacement menu unavailable");
+            for (String variant : List.of("same_owner_noop", "different_owner_noop",
+                    "same_owner_consume", "different_owner_consume")) {
+                VirtualBarrelHandler handler = registerVirtualBarrelHandler(variant);
+                ItemStack incoming = rich(Material.DIAMOND, 9, "virtual-barrel-" + variant);
+                Slimefun.getItemDataService().setItemData(incoming, handler.id());
+                var meta = incoming.getItemMeta();
+                meta.getPersistentDataContainer().set(
+                        handler.ownerKey(), PersistentDataType.STRING, "original-owner");
+                incoming.setItemMeta(meta);
+                ItemStack template = incoming.clone();
+                template.setAmount(1);
+                byte[] originalBytes = incoming.serializeAsBytes();
+                check.that(Slimefun.getItemStackService().isVirtualItem(incoming),
+                        variant + ": native core resolves the registered virtual handler");
+
+                VirtualBarrelMenu registration = virtualBarrelMenu(sfBarrel);
+                barrel.setStored(registration.block(), 0);
+                registration.menu().replaceExistingItem(19, incoming.clone());
+                registration.menu().consumeItem(19, 5);
+                ItemStack control = incoming.clone();
+                if (variant.endsWith("consume")) control.setAmount(4);
+                if (variant.startsWith("different")) {
+                    var controlMeta = control.getItemMeta();
+                    controlMeta.getPersistentDataContainer().set(
+                            handler.ownerKey(), PersistentDataType.STRING, "different-owner");
+                    control.setItemMeta(controlMeta);
+                }
+                check.that(handler.calls().get() == 1 && handler.requested().get() == 5,
+                        variant + ": direct native BlockMenu consumption invokes the real handler once");
+                check.that(Arrays.equals(control.serializeAsBytes(),
+                                registration.menu().getItemInSlot(19).serializeAsBytes()),
+                        variant + ": direct core control keeps its precise virtual replacement semantics");
+                handler.calls().set(0);
+                handler.requested().set(0);
+                registration.menu().replaceExistingItem(19, incoming.clone());
+                sfBarrel.getBlockTicker().tick(registration.block(), sfBarrel, registration.data());
+                ItemStack[] registrationExpected = {null, null, incoming.clone(), null, Utils.keyItem(template)};
+                check.that(handler.calls().get() == 0,
+                        variant + ": first barrel registration never invokes the virtual consumer");
+                checkBarrelPhysicalSlots(check, registrationExpected, registration.menu(),
+                        variant + " registration");
+                check.that(barrel.getStored(registration.block()) == 0
+                                && barrel.visibleContents(registration.block()).safe()
+                                && barrel.visibleContents(registration.block()).amount() == 9,
+                        variant + ": all nine registered original items become exact physical output");
+                rememberVirtualBarrel(fixtures, registration, variant, "registration", 0,
+                        registrationExpected, incoming, null);
+
+                VirtualBarrelMenu deposit = virtualBarrelMenu(sfBarrel);
+                // This fixture measures storage conservation, not the existing
+                // configured per-barrel overflow disposal policy. Persist the
+                // explicit setting so the first restarted tick retains input.
+                StorageCacheUtils.setData(deposit.block().getLocation(), "trash", "false");
+                ItemStack full = incoming.clone();
+                full.setAmount(64);
+                deposit.menu().replaceExistingItem(31, Utils.keyItem(template));
+                deposit.menu().replaceExistingItem(24, full.clone());
+                deposit.menu().replaceExistingItem(25, full.clone());
+                int capacity = barrel.getCapacity(deposit.block());
+                barrel.setStored(deposit.block(), capacity - 5);
+                deposit.menu().replaceExistingItem(19, incoming.clone());
+                handler.calls().set(0);
+                handler.requested().set(0);
+                List<String> lockedDepositBefore = encodeItems(deposit.menu().getContents());
+                deposit.menu().lock();
+                try {
+                    sfBarrel.getBlockTicker().tick(deposit.block(), sfBarrel, deposit.data());
+                    check.that(lockedDepositBefore.equals(encodeItems(deposit.menu().getContents()))
+                                    && barrel.getStored(deposit.block()) == capacity - 5
+                                    && handler.calls().get() == 0,
+                            variant + ": locked native ticker leaves every slot, count and virtual handler untouched");
+                    checkVirtualBarrelDebitRefusal(check, barrel, deposit.menu(), incoming.clone(), 5,
+                            variant + " locked debit");
+                } finally {
+                    deposit.menu().unlock();
+                }
+                ItemStack staleAmount = incoming.clone(); staleAmount.setAmount(8);
+                checkVirtualBarrelDebitRefusal(check, barrel, deposit.menu(), staleAmount, 5,
+                        variant + " stale quantity debit");
+                ItemStack staleOwner = incoming.clone();
+                var staleMeta = staleOwner.getItemMeta();
+                staleMeta.getPersistentDataContainer().set(
+                        handler.ownerKey(), PersistentDataType.STRING, "foreign-owner");
+                staleOwner.setItemMeta(staleMeta);
+                checkVirtualBarrelDebitRefusal(check, barrel, deposit.menu(), staleOwner, 5,
+                        variant + " stale typed-owner debit");
+                checkVirtualBarrelDebitRefusal(check, barrel, deposit.menu(), incoming.clone(), 0,
+                        variant + " nonpositive debit");
+                checkVirtualBarrelDebitRefusal(check, barrel, deposit.menu(), incoming.clone(), 10,
+                        variant + " excessive debit");
+                check.that(handler.calls().get() == 0 && barrel.getStored(deposit.block()) == capacity - 5,
+                        variant + ": every refused physical debit leaves consumer and reserve untouched");
+                sfBarrel.getBlockTicker().tick(deposit.block(), sfBarrel, deposit.data());
+                ItemStack remainingFour = incoming.clone();
+                remainingFour.setAmount(4);
+                ItemStack[] depositExpected = {remainingFour, null, full.clone(), full.clone(), Utils.keyItem(template)};
+                check.that(handler.calls().get() == 0,
+                        variant + ": partial barrel deposit never invokes the virtual consumer");
+                checkBarrelPhysicalSlots(check, depositExpected, deposit.menu(), variant + " partial deposit");
+                check.that(barrel.getStored(deposit.block()) == capacity
+                                && barrel.visibleContents(deposit.block()).safe()
+                                && barrel.visibleContents(deposit.block()).amount() + countSlots(deposit.menu(), new int[] {19, 20})
+                                        == (long) capacity + 132,
+                        variant + ": exactly five physical items credit reserve and four remain, total conserved");
+                rememberVirtualBarrel(fixtures, deposit, variant, "deposit", capacity,
+                        depositExpected, incoming, null);
+
+                VirtualBarrelMenu withdrawal = virtualBarrelMenu(sfBarrel);
+                withdrawal.menu().replaceExistingItem(31, Utils.keyItem(template));
+                withdrawal.menu().replaceExistingItem(25, incoming.clone());
+                barrel.setStored(withdrawal.block(), 0);
+                handler.calls().set(0);
+                handler.requested().set(0);
+                // Delegate to an actual native Bukkit inventory; only the Player
+                // interface is represented by a fixture, not a connected client.
+                org.bukkit.inventory.Inventory received = Bukkit.createInventory(null, 36);
+                org.bukkit.inventory.PlayerInventory receivingInventory =
+                    (org.bukkit.inventory.PlayerInventory) java.lang.reflect.Proxy.newProxyInstance(
+                        org.bukkit.inventory.PlayerInventory.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.inventory.PlayerInventory.class},
+                        (proxy, method, arguments) -> {
+                            if ("addItem".equals(method.getName())) {
+                                return received.addItem((ItemStack[]) arguments[0]);
+                            }
+                            throw new UnsupportedOperationException(
+                                    "Unexpected receiving inventory method: " + method.getName());
+                        });
+                org.bukkit.entity.Player receiver = (org.bukkit.entity.Player)
+                    java.lang.reflect.Proxy.newProxyInstance(
+                        org.bukkit.entity.Player.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.entity.Player.class},
+                        (proxy, method, arguments) -> {
+                            if ("getInventory".equals(method.getName())) return receivingInventory;
+                            throw new UnsupportedOperationException(
+                                    "Unexpected receiver method: " + method.getName());
+                        });
+                List<String> lockedWithdrawalBefore = encodeItems(withdrawal.menu().getContents());
+                withdrawal.menu().lock();
+                try {
+                    barrel.extract(receiver, withdrawal.menu(), withdrawal.block(),
+                            new me.mrCookieSlime.CSCoreLibPlugin.general.Inventory.ClickAction(true, false));
+                    check.that(lockedWithdrawalBefore.equals(encodeItems(withdrawal.menu().getContents()))
+                                    && inventoryCount(received.getContents()) == 0
+                                    && handler.calls().get() == 0 && barrel.getStored(withdrawal.block()) == 0,
+                            variant + ": locked native withdrawal delivers nothing and leaves every source byte unchanged");
+                } finally {
+                    withdrawal.menu().unlock();
+                }
+                barrel.extract(receiver, withdrawal.menu(), withdrawal.block(),
+                        new me.mrCookieSlime.CSCoreLibPlugin.general.Inventory.ClickAction(true, false));
+                ItemStack remainingEight = incoming.clone();
+                remainingEight.setAmount(8);
+                ItemStack[] withdrawalExpected = {null, null, null, remainingEight, Utils.keyItem(template)};
+                long delivered = Arrays.stream(received.getContents()).filter(java.util.Objects::nonNull)
+                        .mapToLong(ItemStack::getAmount).sum();
+                check.that(handler.calls().get() == 0,
+                        variant + ": buffered withdrawal never invokes the virtual consumer");
+                checkBarrelPhysicalSlots(check, withdrawalExpected, withdrawal.menu(), variant + " withdrawal");
+                check.that(delivered == 1 && received.getItem(0) != null
+                                && Arrays.equals(template.serializeAsBytes(), received.getItem(0).serializeAsBytes()),
+                        variant + ": native destination receives exactly one original byte-exact item");
+                check.that(barrel.getStored(withdrawal.block()) == 0
+                                && countSlots(withdrawal.menu(), new int[] {19, 20, 24, 25}) + delivered == 9,
+                        variant + ": eight buffered originals plus one delivered original conserve nine");
+                check.that(Arrays.equals(originalBytes, incoming.serializeAsBytes()),
+                        variant + ": all storage operations preserve the original source snapshot");
+                rememberVirtualBarrel(fixtures, withdrawal, variant, "withdrawal", 0,
+                        withdrawalExpected, incoming, received.getItem(0));
             }
-            barrel.setStored(block, 0);
-
-            final String id = "TEST_FLUFFY_BARREL_VIRTUAL_OWNER_V82";
-            NamespacedKey ownerKey = new NamespacedKey(this, "barrel_virtual_owner_fixture");
-            SlimefunItem virtualItem = new SlimefunItem(
-                    new ItemGroup(new NamespacedKey(this, "barrel_virtual_owner_group"),
-                            new ItemStack(Material.BOOK)),
-                    new SlimefunItemStack(id, Material.DIAMOND, "Virtual owner fixture"),
-                    RecipeType.ENHANCED_CRAFTING_TABLE,
-                    new ItemStack[9]);
-            java.util.concurrent.atomic.AtomicInteger handlerCalls = new java.util.concurrent.atomic.AtomicInteger();
-            virtualItem.addItemHandler(new VirtualItemHandler() {
-                @Override
-                public boolean isVirtualItem(ItemStack stack) {
-                    return stack != null && stack.getType() == Material.DIAMOND
-                            && id.equals(Slimefun.getItemDataService()
-                                    .getItemData(stack).orElse(null));
-                }
-
-                @Override
-                public ItemResult consume(ItemStack stack, int amount, boolean replaceConsumables,
-                                          ConsumeContext context) {
-                    handlerCalls.incrementAndGet();
-                    ItemStack changed = stack.clone();
-                    var changedMeta = changed.getItemMeta();
-                    changedMeta.getPersistentDataContainer().set(
-                            ownerKey, PersistentDataType.STRING, "different-owner");
-                    changed.setItemMeta(changedMeta);
-                    return ItemResult.handled(changed);
-                }
-            });
-            Slimefun.getRegistry().getSlimefunItemIds().put(id, virtualItem);
-
-            ItemStack incoming = new ItemStack(Material.DIAMOND, 9);
-            Slimefun.getItemDataService().setItemData(incoming, id);
-            var meta = incoming.getItemMeta();
-            meta.getPersistentDataContainer().set(ownerKey, PersistentDataType.STRING, "original-owner");
-            incoming.setItemMeta(meta);
-            check.that(Slimefun.getItemStackService().isVirtualItem(incoming),
-                    "native core resolves the real virtual item handler");
-            byte[] originalBytes = incoming.serializeAsBytes();
-            menu.replaceExistingItem(19, incoming.clone());
-            sfBarrel.getBlockTicker().tick(block, sfBarrel, data);
-            ItemStack remains = menu.getItemInSlot(19);
-            check.that(handlerCalls.get() == 1,
-                    "real BlockMenu.consumeItem invokes the virtual handler exactly once");
-            check.that(remains != null && remains.getAmount() == 9,
-                    "virtual replacement preserves all nine physical input items");
-            check.that(remains != null && "different-owner".equals(remains.getItemMeta()
-                            .getPersistentDataContainer().get(ownerKey, PersistentDataType.STRING)),
-                    "actual replacement has different typed PDC despite the same Slimefun ID");
-            check.that(remains != null && id.equals(
-                            Slimefun.getItemDataService().getItemData(remains).orElse(null)),
-                    "virtual replacement still has the same Slimefun ID");
-            check.that(barrel.getStored(block) == 0
-                            && barrel.visibleContents(block).safe()
-                            && barrel.visibleContents(block).amount() == 0,
-                    "production barrel refuses phantom credits for virtual owner replacement");
-            check.that(Arrays.equals(originalBytes, incoming.serializeAsBytes()),
-                    "virtual replacement never mutates the original source snapshot");
+            writeJson(getDataFolder().toPath().resolve("barrel-virtual-physical-restart-fixtures.json"), fixtures);
             return check;
         });
     }
+
+    private static void checkVirtualBarrelDebitRefusal(Check check, Barrel barrel, BlockMenu menu,
+                                                       ItemStack expected, int requested, String label) {
+        List<String> before = encodeItems(menu.getContents());
+        byte[] expectedBefore = expected.serializeAsBytes();
+        try {
+            Method debit = Barrel.class.getDeclaredMethod(
+                    "debitPhysicalSlot", BlockMenu.class, int.class, ItemStack.class, int.class);
+            debit.setAccessible(true);
+            int result = (Integer) debit.invoke(barrel, menu, 19, expected, requested);
+            check.that(result == -1 && before.equals(encodeItems(menu.getContents()))
+                            && Arrays.equals(expectedBefore, expected.serializeAsBytes()),
+                    label + ": rejects before mutation and preserves every native slot and caller snapshot");
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Production physical debit refusal fixture unavailable", failure);
+        }
+    }
+
+    private VirtualBarrelHandler registerVirtualBarrelHandler(String variant) {
+        String id = "TEST_FLUFFY_BARREL_VIRTUAL_" + variant.toUpperCase(java.util.Locale.ROOT);
+        NamespacedKey ownerKey = new NamespacedKey(this, "barrel_virtual_owner_fixture");
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var requested = new java.util.concurrent.atomic.AtomicInteger();
+        SlimefunItem virtualItem = new SlimefunItem(
+                new ItemGroup(new NamespacedKey(this, "barrel_virtual_" + variant), new ItemStack(Material.BOOK)),
+                new SlimefunItemStack(id, Material.DIAMOND, "Virtual owner fixture"),
+                RecipeType.ENHANCED_CRAFTING_TABLE, new ItemStack[9]);
+        virtualItem.addItemHandler(new VirtualItemHandler() {
+            @Override
+            public boolean isVirtualItem(ItemStack stack) {
+                return stack != null && stack.getType() == Material.DIAMOND
+                        && id.equals(Slimefun.getItemDataService().getItemData(stack).orElse(null));
+            }
+            @Override
+            public ItemResult consume(ItemStack stack, int amount, boolean replaceConsumables, ConsumeContext context) {
+                calls.incrementAndGet();
+                requested.set(amount);
+                ItemStack changed = stack.clone();
+                if (variant.endsWith("consume")) changed.setAmount(stack.getAmount() - amount);
+                if (variant.startsWith("different")) {
+                    var meta = changed.getItemMeta();
+                    meta.getPersistentDataContainer().set(ownerKey, PersistentDataType.STRING, "different-owner");
+                    changed.setItemMeta(meta);
+                }
+                return ItemResult.handled(changed);
+            }
+        });
+        Slimefun.getRegistry().getSlimefunItemIds().put(id, virtualItem);
+        return new VirtualBarrelHandler(id, ownerKey, calls, requested);
+    }
+
+    private VirtualBarrelMenu virtualBarrelMenu(SlimefunItem sfBarrel) {
+        fixtureNumber++;
+        Location location = new Location(world, 1536 + fixtureNumber * 128, 64, 1536);
+        Chunk chunk = holdChunk(location);
+        blocks.getChunkData(chunk);
+        Block block = location.getBlock();
+        block.setType(sfBarrel.getItem().getType(), false);
+        SlimefunBlockData data = blocks.createBlock(location, sfBarrel.getId());
+        BlockMenu menu = data.getBlockMenu();
+        if (menu == null || !data.isDataLoaded()) throw new IllegalStateException("Native virtual barrel menu missing");
+        return new VirtualBarrelMenu(block, data, menu);
+    }
+
+    private static void checkBarrelPhysicalSlots(Check check, ItemStack[] expected, BlockMenu menu, String label) {
+        int[] slots = {19, 20, 24, 25, 31};
+        for (int i = 0; i < slots.length; i++) {
+            ItemStack actual = menu.getItemInSlot(slots[i]);
+            check.that(empty(expected[i]) && empty(actual)
+                            || expected[i] != null && actual != null
+                                && Arrays.equals(expected[i].serializeAsBytes(), actual.serializeAsBytes()),
+                    label + ": slot " + slots[i] + " has exact expected native bytes");
+        }
+    }
+
+    private static void rememberVirtualBarrel(List<Map<String, Object>> fixtures, VirtualBarrelMenu barrel,
+                                              String variant, String kind, int stored, ItemStack[] expected,
+                                              ItemStack original, ItemStack delivered) {
+        Map<String, Object> fixture = new LinkedHashMap<>();
+        Location location = barrel.block().getLocation();
+        fixture.put("x", location.getBlockX()); fixture.put("y", location.getBlockY()); fixture.put("z", location.getBlockZ());
+        fixture.put("variant", variant); fixture.put("kind", kind); fixture.put("stored", stored);
+        fixture.put("expected_slots", encodeItems(expected));
+        fixture.put("observed_slots", encodeItems(new ItemStack[] {
+                barrel.menu().getItemInSlot(19), barrel.menu().getItemInSlot(20), barrel.menu().getItemInSlot(24),
+                barrel.menu().getItemInSlot(25), barrel.menu().getItemInSlot(31)}));
+        fixture.put("original", Base64.getEncoder().encodeToString(original.serializeAsBytes()));
+        fixture.put("delivered", delivered == null ? "" : Base64.getEncoder().encodeToString(delivered.serializeAsBytes()));
+        fixtures.add(fixture);
+    }
+
+    private CompletableFuture<Void> readVirtualBarrelPhysicalTransfers() {
+        final List<Map<String, Object>> fixtures;
+        try {
+            Type type = new TypeToken<List<Map<String, Object>>>() {}.getType();
+            fixtures = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                    .resolve("barrel-virtual-physical-restart-fixtures.json")), type);
+        } catch (IOException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        if (fixtures == null || fixtures.size() != 12)
+            return CompletableFuture.failedFuture(new IllegalStateException("Missing virtual physical transfer restart fixtures"));
+        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        for (Map<String, Object> fixture : fixtures) {
+            chain = chain.thenCompose(v -> ownerCompose(() -> {
+                String variant = (String) fixture.get("variant");
+                String kind = (String) fixture.get("kind");
+                VirtualBarrelHandler handler = registerVirtualBarrelHandler(variant);
+                Location location = new Location(world, ((Number) fixture.get("x")).intValue(),
+                        ((Number) fixture.get("y")).intValue(), ((Number) fixture.get("z")).intValue());
+                holdChunk(location);
+                SlimefunBlockData data = blocks.getBlockData(location);
+                if (data == null) throw new IllegalStateException("Virtual physical barrel absent after restart");
+                if (!data.isDataLoaded()) blocks.loadBlockData(data);
+                return waitUntil(() -> data.isDataLoaded() && data.getBlockMenu() != null, 100)
+                        .thenCompose(ready -> owner(() -> {
+                            SlimefunItem sfBarrel = SlimefunItem.getById("SMALL_FLUFFY_BARREL");
+                            if (!(sfBarrel instanceof Barrel barrel))
+                                throw new IllegalStateException("Restart virtual physical barrel unavailable");
+                            BlockMenu menu = data.getBlockMenu();
+                            Block block = location.getBlock();
+                            ItemStack original = ItemStack.deserializeBytes(Base64.getDecoder().decode((String) fixture.get("original")));
+                            ItemStack[] expected = decodeItems(fixture.get("expected_slots"));
+                            int stored = ((Number) fixture.get("stored")).intValue();
+                            Check check = new Check();
+                            check.that(Slimefun.getItemStackService().isVirtualItem(original),
+                                    "Restart fixture still resolves its registered virtual handler");
+                            check.that("SMALL_FLUFFY_BARREL".equals(data.getSfId())
+                                            && barrel.getStored(block) == stored,
+                                    "Physical transfer registration and exact reserve survive separate JVM");
+                            if (kind.equals("deposit")) {
+                                check.that("false".equals(StorageCacheUtils.getData(location, "trash")),
+                                        "Conservation fixture explicitly retains disabled overflow disposal after restart");
+                            }
+                            checkBarrelPhysicalSlots(check, expected, menu, "restart " + kind + " " + variant);
+                            sfBarrel.getBlockTicker().tick(block, sfBarrel, data);
+                            check.that(handler.calls().get() == 0 && barrel.getStored(block) == stored,
+                                    "First restarted ticker never consumes virtual contents or changes saved reserve");
+                            checkBarrelPhysicalSlots(check, expected, menu, "restart tick " + kind + " " + variant);
+                            if (kind.equals("withdrawal")) {
+                                // This is the serialized receipt from the native receiving
+                                // inventory, not proof of a connected player's persistence.
+                                ItemStack delivered = ItemStack.deserializeBytes(Base64.getDecoder().decode((String) fixture.get("delivered")));
+                                ItemStack one = original.clone(); one.setAmount(1);
+                                check.that(Arrays.equals(one.serializeAsBytes(), delivered.serializeAsBytes())
+                                                && countSlots(menu, new int[] {19, 20, 24, 25}) + delivered.getAmount() == 9,
+                                        "Eight persisted source items plus exact prior delivery receipt conserve nine");
+                            }
+                            results.add(check.result("restart-barrel-virtual-" + kind + "-" + variant));
+                            return (Void) null;
+                        }));
+            }));
+        }
+        return chain;
+    }
+
+    private record VirtualBarrelHandler(String id, NamespacedKey ownerKey,
+            java.util.concurrent.atomic.AtomicInteger calls, java.util.concurrent.atomic.AtomicInteger requested) {}
+    private record VirtualBarrelMenu(Block block, SlimefunBlockData data, BlockMenu menu) {}
 
     private CompletableFuture<Check> barrelDisplayLifecycle() {
         return ownerCompose(() -> {
@@ -2561,6 +2821,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                                 }));
                     }));
         }
+        chain = chain.thenCompose(v -> readVirtualBarrelPhysicalTransfers());
         // Require the synthetic invalid-reserve Doctor fixture to remain intact
         // in a newly started Paper JVM, then repeat the real repair operation.
         // Neither an empty display nor a successful restart proves a zero reserve.

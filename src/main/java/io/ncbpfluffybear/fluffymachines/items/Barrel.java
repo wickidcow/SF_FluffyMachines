@@ -349,7 +349,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         if (activeDeliveries.contains(b.getLocation())) return;
         BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
         int capacity = getCapacity(b);
-        if (inv == null) return;
+        if (inv == null || inv.locked()) return;
         if (!syncRegistration(inv, b, capacity)) {
             if (inv.hasViewer()) refreshStatus(inv, getStored(b), capacity);
             return;
@@ -380,8 +380,8 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         if (!matchMeta(Utils.unKeyItem(display), item)) return;
         if (stored < capacity) {
             // Only credit the amount actually removed from the physical input.
-            // The void-returning BlockMenu API can reject a consume or return a
-            // virtual replacement; the requested amount is not a receipt.
+            // Storage moves physical stacks. Recipe/virtual consumption may
+            // change their identity or leave the original quantity untouched.
             storeItem(b, inv, slot, item, capacity, stored,
                     Math.min(item.getAmount(), capacity - stored));
         } else if (isTrashEnabled(b)) {
@@ -421,10 +421,10 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
     }
 
     private void registerItem(Block b, BlockMenu inv, int slot, ItemStack item, int capacity, int stored) {
-        // Capture the exact original identity before consumeItem can mutate its
-        // backing stack. An unconsumed input must never register an empty barrel.
+        // Capture the exact original identity before the physical debit.
+        // An unconsumed input must never register an empty barrel.
         ItemStack registered = new CustomItemStack(Utils.keyItem(item), 1);
-        int credited = verifiedInputConsumption(inv, slot, item, Math.min(item.getAmount(), capacity));
+        int credited = debitPhysicalSlot(inv, slot, item, Math.min(item.getAmount(), capacity));
         if (credited <= 0) return;
         inv.replaceExistingItem(DISPLAY_SLOT, registered);
         setStored(b, stored + credited);
@@ -433,24 +433,29 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
 
     private void storeItem(Block b, BlockMenu inv, int slot, ItemStack item, int capacity,
                            int stored, int requested) {
-        int credited = verifiedInputConsumption(inv, slot, item, requested);
+        int credited = debitPhysicalSlot(inv, slot, item, requested);
         if (credited <= 0) return;
         setStored(b, stored + credited);
         updateMenu(b, inv, false, capacity);
     }
 
     /**
-     * Observe the real BlockMenu slot before and after its void-returning
-     * consumeItem call. Only exact ItemStack identity (including Adventure
-     * components and typed PDC) and a valid physical quantity delta authorize
-     * a credit. Never canonicalize or rewrite stored/historical items.
+     * Move a physical quantity without invoking recipe/virtual consumers or
+     * preset replacement callbacks. Those APIs can transform a remainder or
+     * report a handled no-op and are not physical transfer receipts. Retain the
+     * exact original metadata, reject a locked/stale slot before writing, then
+     * verify its physical delta before crediting reserve. Never restore a
+     * snapshot over an unexpected foreign replacement.
      */
-    private int verifiedInputConsumption(BlockMenu inv, int slot, ItemStack expected, int requested) {
+    private int debitPhysicalSlot(BlockMenu inv, int slot, ItemStack expected, int requested) {
+        if (inv.locked()) return -1;
         ItemStack physical = inv.getItemInSlot(slot);
         if (!isRealItem(physical) || requested <= 0 || requested > physical.getAmount()
-                || !physical.isSimilar(expected)) return -1;
+                || !physical.equals(expected)) return -1;
         ItemStack before = physical.clone();
-        inv.consumeItem(slot, requested);
+        ItemStack remainder = before.clone();
+        remainder.setAmount(before.getAmount() - requested);
+        inv.replaceExistingItem(slot, remainder.getAmount() > 0 ? remainder : null, false);
         ItemStack after = inv.getItemInSlot(slot);
         boolean remains = isRealItem(after);
         int remaining = remains ? after.getAmount() : 0;
@@ -828,7 +833,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
 
     public void extract(Player p, BlockMenu menu, Block b, ClickAction action) {
         Location location = b.getLocation();
-        if (activeDeliveries.contains(location)) return;
+        if (menu.locked() || activeDeliveries.contains(location)) return;
         if (!syncRegistration(menu, b, getCapacity(b))) return;
         ItemStack storedItem = getStoredItem(b);
         int capacity = getCapacity(b);
@@ -849,8 +854,9 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
                 for (int slot : OUTPUT_SLOTS) {
                     ItemStack buffered = menu.getItemInSlot(slot);
                     if (isRealItem(buffered)) {
-                        if (deliverSingle(p, buffered)) {
-                            menu.consumeItem(slot);
+                        ItemStack expected = buffered.clone();
+                        if (deliverSingle(p, expected)
+                                && debitPhysicalSlot(menu, slot, expected, 1) == 1) {
                             updateMenu(b, menu, false, capacity);
                         }
                         return;

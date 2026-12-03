@@ -1,8 +1,8 @@
 package io.ncbpfluffybear.fluffymachines.items;
 
 /**
- * Read-only accounting for the void-returning BlockMenu.consumeItem API.
- * A caller must snapshot the input before consumption and compare the same
+ * Read-only accounting for a physical BlockMenu slot debit.
+ * A caller must snapshot the input before the write and compare the same
  * slot afterwards. This helper does not change inventory or item metadata.
  */
 final class BarrelInputAccounting {
@@ -11,7 +11,7 @@ final class BarrelInputAccounting {
     /**
      * @param before amount in the slot before consumption
      * @param after amount remaining in that slot, or zero when empty
-     * @param requested number requested from consumeItem
+     * @param requested number requested from the physical slot
      * @param sameIdentity whether a nonempty remainder has exactly the same
      *                     item identity (including components and typed PDC)
      * @return verified amount consumed, or -1 if observation is unsafe

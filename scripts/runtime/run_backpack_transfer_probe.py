@@ -55,7 +55,11 @@ EXPECTED_CASES = NEGATIVE_CONTROLS | ORDINARY_CONTROLS | {
 EXPECTED_RESTART_CASES = {f"restart-{identity}-BACKPACK_{machine}"
                           for identity in ("pdc", "legacy") for machine in ("LOADER", "UNLOADER")} | {"restart-barrel-single-reserve", "restart-barrel-single-buffer", "restart-barrel-mixed-break", "restart-barrel-cargo-contents", "restart-barrel-real-cargo-network", "restart-dolly-locked-chest-state",
                                                                        "restart-barrel-historical-item-nonmerge",
-                                                                       "restart-watering-can-charge-parity", "restart-barrel-doctor-invalid-count-preserved"}
+                                                                       "restart-watering-can-charge-parity", "restart-barrel-doctor-invalid-count-preserved"} | {
+    f"restart-barrel-virtual-{kind}-{variant}"
+    for kind in ("registration", "deposit", "withdrawal")
+    for variant in ("same_owner_noop", "different_owner_noop", "same_owner_consume", "different_owner_consume")
+}
 
 
 def inspect_log(path: Path) -> dict:
