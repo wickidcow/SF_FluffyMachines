@@ -144,6 +144,7 @@ def validate_withdrawals(transfer: dict, restart: dict) -> None:
         "overflow-reduced": (4000, 32, True, 1),
         "overflow-transformed": (4000, 0, True, 1),
         "overflow-oversized": (4000, 0, True, 1),
+        "overflow-removed": (4000, 0, True, 1),
         "small-ordinary": (37, 37, False, 1),
         "small-cancelled": (37, 0, True, 1),
     }
@@ -155,7 +156,10 @@ def validate_withdrawals(transfer: dict, restart: dict) -> None:
         if (row["initial"] != initial or row["stored_after"] != str(initial - delivered)
                 or row["live_dust"] != delivered or row["foreign_entities"] != 0
                 or row["cancelled"] is not cancelled or row["attempts"] != attempts
-                or any(row[k] is not True for k in ("slots_retained", "template_retained", "record_retained", "passed"))):
+                or len(row["immediate_attempts"]) != attempts
+                or len({entity["uuid"] for entity in row["immediate_attempts"]}) != attempts
+                or initial != int(row["stored_after"]) + row["live_dust"]
+                or any(row[k] is not True for k in ("slots_retained", "template_retained", "record_retained", "quantity_conserved", "passed"))):
             raise ValueError("Native reserve delivery conservation failed: " + row["name"])
     retained = {name for name, (_, _, cancelled, _) in expected.items() if cancelled}
     rows = restart["withdrawals"]

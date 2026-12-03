@@ -183,9 +183,13 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                 new WithdrawalSpec("overflow-reduced", 4000, "reduce", 32, true),
                 new WithdrawalSpec("overflow-transformed", 4000, "transform", 0, true),
                 new WithdrawalSpec("overflow-oversized", 4000, "oversize", 0, true),
+                new WithdrawalSpec("overflow-removed", 4000, "remove", 0, true),
                 new WithdrawalSpec("small-ordinary", 37, "ordinary", 37, false),
                 new WithdrawalSpec("small-cancelled", 37, "cancel", 0, true));
-        CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
+        // A real player breaking a block has an entity-loaded destination.
+        // A chunk ticket alone is not an entity-load barrier in this no-client fixture.
+        Chunk destination = world.getChunkAt(256, 256);
+        CompletableFuture<Void> chain = waitUntil(destination::isEntitiesLoaded, 200);
         for (int index = 0; index < specs.size(); index++) {
             final int x = index;
             WithdrawalSpec spec = specs.get(index);
@@ -225,6 +229,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
                     case "reduce" -> { ItemStack changed = entity.getItemStack().clone(); changed.setAmount(32); entity.setItemStack(changed); }
                     case "transform" -> entity.setItemStack(new ItemStack(Material.STICK, 1));
                     case "oversize" -> { ItemStack changed = entity.getItemStack().clone(); changed.setAmount(65); entity.setItemStack(changed); }
+                    case "remove" -> entity.remove();
                     default -> { }
                 }
             }
@@ -252,8 +257,12 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         } finally {
             HandlerList.unregisterAll(listener);
         }
+        List<Map<String, Object>> immediate = attempted.stream()
+                .map(entity -> Map.<String, Object>of("uuid", entity.getUniqueId().toString(),
+                        "valid", entity.isValid(), "dead", entity.isDead(),
+                        "amount", entity.getItemStack().getAmount())).toList();
         CompletableFuture<Void> delayed = new CompletableFuture<>();
-        Bukkit.getScheduler().runTaskLater(this, () -> delayed.complete(null), 2);
+        Bukkit.getScheduler().runTaskLater(this, () -> delayed.complete(null), 5);
         return delayed.thenCompose(ignored -> ownerCompose(() -> {
             List<Item> live = world.getNearbyEntities(location, 3, 3, 3).stream()
                     .filter(Item.class::isInstance).map(Item.class::cast).filter(Item::isValid).toList();
@@ -265,6 +274,8 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
             row.put("stored_after", StorageCacheUtils.getData(location, "stored"));
             row.put("live_dust", amount); row.put("foreign_entities", foreign);
             row.put("attempts", attempted.size()); row.put("cancelled", event.isCancelled());
+            row.put("immediate_attempts", immediate);
+            row.put("quantity_conserved", spec.stored() == Integer.parseInt((String) row.get("stored_after")) + amount);
             row.put("slots_retained", java.util.Objects.equals(inputBefore, encode(menu.getItemInSlot(10)))
                     && java.util.Objects.equals(outputBefore, encode(menu.getItemInSlot(13)))
                     && java.util.Objects.equals(ingotBefore, encode(menu.getItemInSlot(16))));
@@ -276,6 +287,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
             row.put("type", StorageCacheUtils.getData(location, "type"));
             row.put("passed", Integer.toString(spec.stored() - spec.delivered()).equals(row.get("stored_after"))
                     && amount == spec.delivered() && foreign == 0 && event.isCancelled() == spec.cancelled()
+                    && Boolean.TRUE.equals(row.get("quantity_conserved"))
                     && Boolean.TRUE.equals(row.get("slots_retained")) && Boolean.TRUE.equals(row.get("template_retained"))
                     && Boolean.TRUE.equals(row.get("record_retained")) && !attempted.isEmpty());
             withdrawals.add(row);
@@ -293,7 +305,7 @@ public final class SuperheatedFurnaceCapacityProbe extends JavaPlugin {
         try {
             List<Map<String, Object>> saved = JSON.fromJson(Files.readString(getDataFolder().toPath()
                     .resolve("withdrawal-fixtures.json")), new TypeToken<List<Map<String, Object>>>() {}.getType());
-            if (saved == null || saved.size() != 8) throw new IllegalStateException("Withdrawal restart fixtures missing");
+            if (saved == null || saved.size() != 9) throw new IllegalStateException("Withdrawal restart fixtures missing");
             CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
             for (Map<String, Object> fixture : saved) {
                 if (!Boolean.TRUE.equals(fixture.get("cancelled"))) continue;

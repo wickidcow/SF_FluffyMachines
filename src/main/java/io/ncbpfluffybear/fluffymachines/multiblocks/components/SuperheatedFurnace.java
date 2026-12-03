@@ -250,6 +250,11 @@ public class SuperheatedFurnace extends NonHopperableBlock {
      * transformed or oversized spawned entity is rolled back, not counted.
      */
     private Delivery deliverDust(Block block, ItemStack template, int attempted) {
+        // A chunk can have block data before its entities are loaded. Do not
+        // start a delivery while the destination cannot confirm entity admission.
+        if (!block.getChunk().isEntitiesLoaded()) {
+            return new Delivery(0, true);
+        }
         ItemStack expected = template.clone();
         expected.setAmount(attempted);
         Item[] created = new Item[1];
@@ -261,7 +266,15 @@ public class SuperheatedFurnace extends NonHopperableBlock {
             Bukkit.getLogger().log(Level.WARNING, "Foundry dust spawn interrupted at " + block.getLocation(), failure);
         }
         Item entity = created[0];
-        if (entity == null || !entity.isValid() || entity.isDead()) {
+        if (entity == null) {
+            return new Delivery(0, true);
+        }
+        if (!entity.isValid() || entity.isDead()) {
+            // Invalid immediately after drop does not establish that the spawn
+            // was cancelled: Paper can admit it later. Discard this attempt's
+            // captured entity even when it is not yet valid, before retaining
+            // the reserve. Never leave an ambiguous pending spawn unaccounted.
+            entity.remove();
             return new Delivery(0, true);
         }
         ItemStack actual = entity.getItemStack();
