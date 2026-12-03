@@ -1477,10 +1477,101 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                     }
                 }
             }
+            for (boolean reserve : new boolean[] {true, false}) {
+                singleWithdrawalRestartWrite(check, barrel, sfBarrel, template, reserve);
+            }
             check.note("Real production Barrel.extract and BlockMenu on native Paper; "
                     + "player inventory is a minimal API test double, not a connected-player interaction.");
             return check;
         });
+    }
+
+    /** Native inventory insertion and cancelled drops on dedicated persistent barrels. */
+    private void singleWithdrawalRestartWrite(Check check, Barrel barrel, SlimefunItem sfBarrel,
+            ItemStack template, boolean reserve) {
+        fixtureNumber++;
+        Location loc = new Location(world, 1536 + fixtureNumber * 128, 64, 1536);
+        Chunk chunk = holdChunk(loc);
+        blocks.getChunkData(chunk);
+        Block block = loc.getBlock();
+        block.setType(sfBarrel.getItem().getType(), false);
+        SlimefunBlockData data = blocks.createBlock(loc, sfBarrel.getId());
+        BlockMenu menu = data.getBlockMenu();
+        if (menu == null || !data.isDataLoaded()) throw new IllegalStateException("Missing withdrawal fixture");
+        ItemStack full = template.clone();
+        full.setAmount(template.getMaxStackSize());
+        ItemStack buffered = template.clone();
+        buffered.setAmount(14);
+        barrel.setStored(block, reserve ? 14 : 0);
+        menu.replaceExistingItem(31, Utils.keyItem(template));
+        menu.replaceExistingItem(24, reserve ? full.clone() : null);
+        menu.replaceExistingItem(25, reserve ? full.clone() : buffered);
+        var nativeInventory = Bukkit.createInventory(null, 36);
+        org.bukkit.inventory.PlayerInventory inventory = (org.bukkit.inventory.PlayerInventory)
+                java.lang.reflect.Proxy.newProxyInstance(org.bukkit.inventory.PlayerInventory.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.inventory.PlayerInventory.class}, (proxy, method, args) -> {
+                            if ("addItem".equals(method.getName())) return nativeInventory.addItem((ItemStack[]) args[0]);
+                            throw new UnsupportedOperationException(method.getName());
+                        });
+        org.bukkit.entity.Player player = (org.bukkit.entity.Player)
+                java.lang.reflect.Proxy.newProxyInstance(org.bukkit.entity.Player.class.getClassLoader(),
+                        new Class<?>[] {org.bukkit.entity.Player.class}, (proxy, method, args) -> switch (method.getName()) {
+                            case "getInventory" -> inventory;
+                            case "getWorld" -> world;
+                            case "getLocation" -> loc.clone().add(0.5, 1, 0.5);
+                            case "sendMessage" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        });
+        var action = new me.mrCookieSlime.CSCoreLibPlugin.general.Inventory.ClickAction(true, false);
+        String label = reserve ? "reserve" : "buffer";
+        long total = 13L + (reserve ? 2L * full.getAmount() : 0L);
+        List<org.bukkit.entity.Item> spawned = new ArrayList<>();
+        org.bukkit.event.Listener listener = new org.bukkit.event.Listener() {};
+        getServer().getPluginManager().registerEvent(org.bukkit.event.entity.ItemSpawnEvent.class,
+                listener, org.bukkit.event.EventPriority.HIGHEST, (ignored, event) -> {
+                    var spawn = (org.bukkit.event.entity.ItemSpawnEvent) event;
+                    if (spawn.getLocation().getWorld() == world
+                            && spawn.getLocation().distanceSquared(loc) <= 16
+                            && template.isSimilar(spawn.getEntity().getItemStack())) {
+                        spawned.add(spawn.getEntity());
+                        spawn.setCancelled(true);
+                    }
+                }, this, false);
+        try {
+            barrel.extract(player, menu, block, action);
+            check.that(spawned.isEmpty(), label + ": native inventory acceptance does not spawn an item");
+            check.that(nativeInventory.getItem(0) != null && Arrays.equals(template.serializeAsBytes(),
+                    nativeInventory.getItem(0).serializeAsBytes()), label + ": native inventory receives exact one item");
+            check.that(barrel.visibleContents(block).safe() && barrel.visibleContents(block).amount() == total,
+                    label + ": accepted inventory insertion debits exactly one");
+            // Dispose of the accounted-for test item and fill the synthetic inventory with incompatible items.
+            for (int i = 0; i < nativeInventory.getSize(); i++) {
+                nativeInventory.setItem(i, new ItemStack(Material.STONE, 64));
+            }
+            barrel.extract(player, menu, block, action);
+            check.that(spawned.size() == 1 && spawned.stream().noneMatch(e -> e.isValid() && !e.isDead()),
+                    label + ": full native inventory causes exactly one cancelled spawn");
+            check.that(barrel.visibleContents(block).safe() && barrel.visibleContents(block).amount() == total,
+                    label + ": cancelled withdrawal retains all remaining items");
+            check.that(barrel.getStored(block) == (reserve ? 13 : 0), label + ": retained reserve exact");
+            check.that(Arrays.equals(template.serializeAsBytes(), barrel.getStoredItem(block).serializeAsBytes()),
+                    label + ": registered template exact");
+            ItemStack output = reserve ? full.clone() : template.clone();
+            if (!reserve) output.setAmount(13);
+            check.that(menu.getItemInSlot(25) != null && Arrays.equals(output.serializeAsBytes(),
+                    menu.getItemInSlot(25).serializeAsBytes()), label + ": retained second output exact");
+            check.that(reserve ? menu.getItemInSlot(24) != null && Arrays.equals(full.serializeAsBytes(),
+                    menu.getItemInSlot(24).serializeAsBytes()) : menu.getItemInSlot(24) == null,
+                    label + ": first output unchanged");
+            writeJson(getDataFolder().toPath().resolve("barrel-single-" + label + "-restart.json"),
+                    Map.of("x", loc.getBlockX(), "y", loc.getBlockY(), "z", loc.getBlockZ(),
+                            "stored", reserve ? 13 : 0, "total", total,
+                            "template", Base64.getEncoder().encodeToString(template.serializeAsBytes()),
+                            "output", Base64.getEncoder().encodeToString(output.serializeAsBytes())));
+        } finally {
+            org.bukkit.event.HandlerList.unregisterAll(listener);
+            for (org.bukkit.entity.Item entity : spawned) if (entity.isValid()) entity.remove();
+        }
     }
 
     /**
@@ -2362,6 +2453,61 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             results.add(check.result("restart-watering-can-charge-parity"));
             return (Void) null;
         }));
+        // Mandatory reload of both cancelled withdrawals from actual persisted storage.
+        for (String label : List.of("reserve", "buffer")) {
+            chain = chain.thenCompose(v -> {
+                final Map<String, Object> fixture;
+                try {
+                    Type mapType = new TypeToken<Map<String, Object>>() {}.getType();
+                    fixture = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                            .resolve("barrel-single-" + label + "-restart.json")), mapType);
+                } catch (IOException failure) {
+                    return CompletableFuture.failedFuture(failure);
+                }
+                if (fixture == null) return CompletableFuture.failedFuture(
+                        new IllegalStateException("Missing cancelled withdrawal fixture: " + label));
+                return ownerCompose(() -> {
+                    Location location = new Location(world, ((Number) fixture.get("x")).intValue(),
+                            ((Number) fixture.get("y")).intValue(), ((Number) fixture.get("z")).intValue());
+                    holdChunk(location);
+                    SlimefunBlockData data = blocks.getBlockData(location);
+                    if (data == null) throw new IllegalStateException("Cancelled withdrawal barrel absent after restart");
+                    if (!data.isDataLoaded()) blocks.loadBlockData(data);
+                    return waitUntil(() -> data.isDataLoaded() && data.getBlockMenu() != null, 100)
+                            .thenCompose(ready -> owner(() -> {
+                                BlockMenu menu = data.getBlockMenu();
+                                SlimefunItem sf = SlimefunItem.getById("SMALL_FLUFFY_BARREL");
+                                if (!(sf instanceof Barrel barrel) || menu == null)
+                                    throw new IllegalStateException("Missing cancelled withdrawal barrel");
+                                Block block = location.getBlock();
+                                Check check = new Check();
+                                byte[] template = Base64.getDecoder().decode((String) fixture.get("template"));
+                                byte[] output = Base64.getDecoder().decode((String) fixture.get("output"));
+                                long total = ((Number) fixture.get("total")).longValue();
+                                int stored = ((Number) fixture.get("stored")).intValue();
+                                check.that("SMALL_FLUFFY_BARREL".equals(data.getSfId())
+                                        && barrel.getStored(block) == stored,
+                                        "Cancelled withdrawal reserve and registration survive separate JVM");
+                                check.that(barrel.visibleContents(block).safe()
+                                        && barrel.visibleContents(block).amount() == total,
+                                        "Cancelled withdrawal total survives separate JVM");
+                                check.that(Arrays.equals(template, barrel.getStoredItem(block).serializeAsBytes()),
+                                        "Cancelled withdrawal registered template exact after restart");
+                                check.that(menu.getItemInSlot(25) != null && Arrays.equals(output,
+                                        menu.getItemInSlot(25).serializeAsBytes()), "Second output exact after restart");
+                                check.that(stored > 0 ? menu.getItemInSlot(24) != null && Arrays.equals(output,
+                                        menu.getItemInSlot(24).serializeAsBytes()) : menu.getItemInSlot(24) == null,
+                                        "First output exact after restart");
+                                sf.getBlockTicker().tick(block, sf, data);
+                                check.that(barrel.visibleContents(block).safe()
+                                        && barrel.visibleContents(block).amount() == total,
+                                        "First actual ticker conserves cancelled withdrawal total");
+                                results.add(check.result("restart-barrel-single-" + label));
+                                return (Void) null;
+                            }));
+                });
+            });
+        }
         // A separate process must reload both output buffers and the durable reserve.
         return chain.thenCompose(v -> {
             final Map<String, Object> fixture;
