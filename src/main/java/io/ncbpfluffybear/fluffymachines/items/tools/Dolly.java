@@ -29,6 +29,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 
@@ -340,6 +341,16 @@ public class Dolly extends SimpleSlimefunItem<ItemUseHandler> {
             return false;
         }
 
+        final String restoredLock;
+        try {
+            // The existing carried format stores one primary string lock and
+            // applies that same value to both destination halves.
+            restoredLock = ((org.bukkit.block.Chest) block.getState()).getLock();
+        } catch (RuntimeException unreadable) {
+            Utils.send(player, "&cThis Dolly cannot verify the chest lock. The chest was left untouched.");
+            return false;
+        }
+
         for (Block chestBlock : getChestBlocks(block)) {
             if (StorageCacheUtils.hasSlimefunBlock(chestBlock.getLocation())) {
                 return false;
@@ -354,8 +365,43 @@ public class Dolly extends SimpleSlimefunItem<ItemUseHandler> {
             if (!canPickupLockedChest.getValue() && state.isLocked()) {
                 return false;
             }
+            if (!canPreserveLock(state, restoredLock)) {
+                Utils.send(player, "&cThis Dolly cannot preserve that chest lock. The chest was left untouched.");
+                return false;
+            }
         }
         return true;
+    }
+
+    /**
+     * A modern item/component lock cannot be reconstructed from getLock().
+     * Check the actual legacy restore on detached public snapshots before any
+     * backpack or source write. Comparing against the primary lock also refuses
+     * double chests whose halves would receive different access rules.
+     */
+    private static boolean canPreserveLock(org.bukkit.block.Chest state, @Nullable String restoredLock) {
+        try {
+            org.bukkit.block.Chest original = (org.bukkit.block.Chest) state.copy();
+            org.bukkit.block.Chest restored = (org.bukkit.block.Chest) state.copy();
+            restored.setLock(restoredLock == null || restoredLock.isEmpty() ? null : restoredLock);
+            ItemStack before = detachedChestItem(original);
+            ItemStack after = detachedChestItem(restored);
+            return before.equals(after) && Arrays.equals(before.serializeAsBytes(), after.serializeAsBytes());
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+    }
+
+    private static ItemStack detachedChestItem(org.bukkit.block.Chest snapshot) {
+        ItemStack carrier = new ItemStack(snapshot.getType());
+        if (!(carrier.getItemMeta() instanceof BlockStateMeta meta)) {
+            throw new IllegalStateException("Chest snapshot has no block-state carrier");
+        }
+        meta.setBlockState(snapshot);
+        if (!carrier.setItemMeta(meta)) {
+            throw new IllegalStateException("Chest snapshot metadata was not retained");
+        }
+        return carrier;
     }
 
     private void pickupChest(ItemStack dolly, PlayerBackpack backpack, Block chest, Player player) {

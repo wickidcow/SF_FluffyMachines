@@ -63,6 +63,9 @@ EXPECTED_RESTART_CASES = {f"restart-{identity}-BACKPACK_{machine}"
 EXPECTED_RESTART_CASES |= {f"restart-foundry-ignition-{mode}"
                            for mode in ("accepted", "cancelled", "replace_furnace", "replace_hand", "reentrant")}
 
+EXPECTED_RESTART_CASES |= {f"restart-dolly-lock-guard-{mode}" for mode in (
+    "unlocked", "legacy_name", "item_material", "item_unnamed_pdc", "item_named_pdc",
+    "pair_equal_legacy", "pair_equal_unlocked", "pair_different_legacy", "pair_locked_unlocked", "pair_unlocked_locked")}
 
 def inspect_log(path: Path) -> dict:
     """Classify concrete plugin failures separately from retained host/network diagnostics."""
