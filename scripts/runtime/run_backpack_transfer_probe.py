@@ -23,6 +23,7 @@ import sys
 import time
 from urllib.parse import urlparse
 import zipfile
+from paxel_native_nbt import verify_paxel_receipts
 
 
 NEGATIVE_CONTROLS = {
@@ -67,6 +68,9 @@ EXPECTED_RESTART_CASES |= {f"restart-dolly-lock-guard-{mode}" for mode in (
     "unlocked", "legacy_name", "item_material", "item_unnamed_pdc", "item_named_pdc",
     "pair_equal_legacy", "pair_equal_unlocked", "pair_different_legacy", "pair_locked_unlocked", "pair_unlocked_locked")}
 
+EXPECTED_RESTART_CASES |= {f"restart-paxel-native-{tier}-{amount}"
+                           for tier in ("diamond", "netherite") for amount in (1, 3)}
+
 def inspect_log(path: Path) -> dict:
     """Classify concrete plugin failures separately from retained host/network diagnostics."""
     clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", path.read_text(encoding="utf-8", errors="replace"))
@@ -99,6 +103,35 @@ def inspect_log(path: Path) -> dict:
 def digest(path: Path) -> str:
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+
+def paxel_reader_evidence() -> dict:
+    source = Path(__file__).resolve().with_name("paxel_native_nbt.py")
+    return {"path": str(source), "sha256": digest(source)}
+
+
+def verify_paxel_receipts_pinned(folder: Path, expected_reader: dict) -> dict:
+    if paxel_reader_evidence() != expected_reader:
+        raise ValueError("Paxel native receipt reader changed during the run")
+    return {"reader_source_sha256": expected_reader["sha256"], **verify_paxel_receipts(folder)}
+
+
+def retain_paxel_receipts(work: Path) -> dict:
+    """Preserve both original native streams in the uploaded evidence directory."""
+    receipts = {}
+    for name in ("paxel-registered-restart-fixtures.json", "paxel-registered-native-reload.json"):
+        source = work / "plugins" / "FluffyBackpackProbe" / name
+        destination = work / "evidence" / name
+        if destination.exists():
+            raise ValueError("Refusing stale retained Paxel receipt: " + name)
+        identity = {"size": source.stat().st_size, "sha256": digest(source)}
+        shutil.copy2(source, destination)
+        if (destination.stat().st_size != identity["size"] or digest(destination) != identity["sha256"]
+                or source.stat().st_size != identity["size"] or digest(source) != identity["sha256"]):
+            raise ValueError("Paxel native receipt changed while retaining evidence: " + name)
+        receipts[name] = identity
+    return receipts
 
 
 def jar_input(path: Path) -> dict:
@@ -282,7 +315,8 @@ def main() -> int:
     manifest = {"schema": 1, "expected_mode": args.expect, "inputs": supplied,
                 "java_version": subprocess.check_output([str(java), "-version"], stderr=subprocess.STDOUT, text=True),
                 "scope": "Disposable real Paper inventories, registered addon tickers and core persistence; no connected player or Folia claim",
-                "phases": [], "result": "INCOMPLETE", "bstats_enabled_before_first_boot": False}
+                "phases": [], "result": "INCOMPLETE", "bstats_enabled_before_first_boot": False,
+                "paxel_native_receipt_reader": paxel_reader_evidence()}
     manifest_path = work / "evidence" / "manifest.json"
     atexit.register(lambda: manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8"))
     if args.runtime_template:
@@ -382,6 +416,13 @@ def main() -> int:
         synchronized = transfer.get("registered_synchronized_tickers", {})
         accepted = (infrastructure_ok and transfer.get("passed") and not failures
                     and synchronized == {"BACKPACK_LOADER": True, "BACKPACK_UNLOADER": True})
+    try:
+        manifest["paxel_native_raw_receipts"] = retain_paxel_receipts(work)
+        manifest["paxel_native_item_receipt_gate"] = verify_paxel_receipts_pinned(
+            work / "evidence", manifest["paxel_native_receipt_reader"])
+    except (OSError, ValueError, KeyError, TypeError, AssertionError) as failure:
+        manifest["paxel_native_item_receipt_gate"] = {"error": str(failure)}
+        accepted = False
     manifest["observed_failed_cases"] = sorted(failures)
     manifest["expected_case_set_present"] = case_set_ok
     manifest["plugin_log_gate_passed"] = log_ok

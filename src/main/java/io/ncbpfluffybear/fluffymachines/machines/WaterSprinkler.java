@@ -102,7 +102,8 @@ public class WaterSprinkler extends AbstractGrowthAccelerator {
             return;
         }
 
-        if (getCharge(b.getLocation()) >= getEnergyConsumption()) {
+        final long energyCost = getEnergyConsumption();
+        if (getChargeLong(b.getLocation()) >= energyCost) {
             for (int x = -getRadius(); x <= getRadius(); x++) {
                 for (int z = -getRadius(); z <= getRadius(); z++) {
                     final Block block = b.getRelative(x, 0, z);
@@ -115,8 +116,18 @@ public class WaterSprinkler extends AbstractGrowthAccelerator {
                     BlockData blockData = block.getBlockData();
 
                     if (blockData instanceof Ageable) {
+                        // Every crop attempt needs its own funded debit. The
+                        // core's removal API clamps at zero; it cannot prove
+                        // that another crop still has enough energy to grow.
+                        long charge = getChargeLong(b.getLocation());
+                        if (charge < energyCost) {
+                            return;
+                        }
+                        removeCharge(b.getLocation(), energyCost);
+                        if (getChargeLong(b.getLocation()) != charge - energyCost) {
+                            return;
+                        }
                         grow(block);
-                        removeCharge(b.getLocation(), getEnergyConsumption());
                     }
                 }
             }
