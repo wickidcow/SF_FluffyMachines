@@ -1,0 +1,14 @@
+name: FluffyAltarProbe
+version: 1.0
+main: audit.AltarOutputProbe
+api-version: '1.21.11'
+depend: [Slimefun, SoulJars]
+loadbefore: [FluffyMachines]
+commands:
+  fluffyaltarprobe:
+    description: Disposable actual altar output-conservation witness
+    permission: fluffyaltarprobe.run
+permissions:
+  fluffyaltarprobe.run:
+    default: op
+
