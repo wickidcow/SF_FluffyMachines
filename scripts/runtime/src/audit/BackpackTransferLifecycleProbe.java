@@ -289,6 +289,297 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                 throw new IllegalStateException("Production Dolly chest state bridge unavailable", ex);
             }
             return check;
+        }).thenCompose(check -> dollyLockPreservation().thenApply(guard -> {
+            check.assertions.addAll(guard.assertions);
+            check.notes.addAll(guard.notes);
+            return check;
+        }));
+    }
+
+    /** Read-only native predicate observation for the isolated lock regression. */
+    private static Object dollyNativeLock(org.bukkit.block.Chest chest) throws ReflectiveOperationException {
+        Method reader = null;
+        for (Class<?> type = chest.getClass(); type != null && reader == null; type = type.getSuperclass()) {
+            try { reader = type.getDeclaredMethod("getSnapshot"); }
+            catch (NoSuchMethodException absent) { /* protected inherited fixture accessor */ }
+        }
+        if (reader == null) throw new NoSuchMethodException("Native chest snapshot accessor");
+        reader.setAccessible(true);
+        Object snapshot = reader.invoke(chest);
+        return snapshot.getClass().getField("lockKey").get(snapshot);
+    }
+
+    private static Map<String, Boolean> dollyLockTruth(org.bukkit.block.Chest chest, Map<String, ItemStack> keys)
+            throws ReflectiveOperationException {
+        Object lock = dollyNativeLock(chest);
+        Method copy = Class.forName("org.bukkit.craftbukkit.inventory.CraftItemStack")
+                .getMethod("asNMSCopy", ItemStack.class);
+        Method unlocks = lock.getClass().getMethod("unlocksWith", copy.getReturnType());
+        Map<String, Boolean> truth = new LinkedHashMap<>();
+        for (var key : keys.entrySet())
+            truth.put(key.getKey(), (Boolean) unlocks.invoke(lock, copy.invoke(null, key.getValue())));
+        return truth;
+    }
+
+    private static String dollyChestBytes(org.bukkit.block.Chest chest) {
+        ItemStack carrier = new ItemStack(chest.getType());
+        var meta = (org.bukkit.inventory.meta.BlockStateMeta) carrier.getItemMeta();
+        meta.setBlockState(chest);
+        carrier.setItemMeta(meta);
+        return Base64.getEncoder().encodeToString(carrier.serializeAsBytes());
+    }
+
+    private static ItemStack dollyLegacyKey(String name) {
+        ItemStack key = new ItemStack(Material.DIAMOND);
+        var meta = key.getItemMeta();
+        // Exact legacy name construction is intentional: an Adventure literal
+        // can have a different native component shape from setLock(String).
+        meta.setDisplayName(name);
+        key.setItemMeta(meta);
+        return key;
+    }
+
+    private List<Block> dollyFixtureBlocks(Location location, boolean pair) {
+        holdChunk(location);
+        List<Block> parts = new ArrayList<>();
+        for (int index = 0; index < (pair ? 2 : 1); index++) {
+            Block block = location.clone().add(index, 0, 0).getBlock();
+            block.setType(Material.TRAPPED_CHEST, false);
+            var data = (org.bukkit.block.data.type.Chest) block.getBlockData();
+            data.setFacing(BlockFace.NORTH);
+            data.setType(pair ? (index == 0 ? org.bukkit.block.data.type.Chest.Type.LEFT
+                    : org.bukkit.block.data.type.Chest.Type.RIGHT) : org.bukkit.block.data.type.Chest.Type.SINGLE);
+            block.setBlockData(data, false);
+            parts.add(block);
+        }
+        return parts;
+    }
+
+    /** Real admission checks, including the primary-lock rule for both halves. */
+    private CompletableFuture<Check> dollyLockPreservation() {
+        return owner(() -> {
+            Check check = new Check();
+            SlimefunItem dolly = SlimefunItem.getById("DOLLY");
+            if (dolly == null) throw new IllegalStateException("Registered Dolly missing");
+            List<Map<String, Object>> fixtures = new ArrayList<>();
+            try {
+                Method guard = dolly.getClass().getDeclaredMethod("canPreserveLock", org.bukkit.block.Chest.class, String.class);
+                Method pickup = dolly.getClass().getDeclaredMethod("canPickupChest", Block.class, org.bukkit.entity.Player.class);
+                Method save = dolly.getClass().getDeclaredMethod("setStoredChestData", ItemStack.class,
+                        Material.class, Material.class, String.class, String.class);
+                Method restore = dolly.getClass().getDeclaredMethod("applyStoredChestData", ItemStack.class, Block.class, Block.class);
+                for (Method method : List.of(guard, pickup, save, restore)) method.setAccessible(true);
+                for (String mode : List.of("unlocked", "legacy_name", "item_material", "item_unnamed_pdc", "item_named_pdc",
+                        "pair_equal_legacy", "pair_equal_unlocked", "pair_different_legacy", "pair_locked_unlocked", "pair_unlocked_locked")) {
+                    boolean pair = mode.startsWith("pair_");
+                    boolean allowed = List.of("unlocked", "legacy_name", "pair_equal_legacy", "pair_equal_unlocked").contains(mode);
+                    fixtureNumber++;
+                    Location location = new Location(world, 16384 + fixtureNumber * 128, 64, 12288);
+                    List<Block> parts = dollyFixtureBlocks(location, pair);
+                    ItemStack exactKey = mode.equals("legacy_name") || pair ? dollyLegacyKey("Dolly native lock key") : new ItemStack(Material.DIAMOND);
+                    if (mode.contains("_pdc")) {
+                        var meta = exactKey.getItemMeta();
+                        if (mode.equals("item_named_pdc")) meta.displayName(Component.text("Dolly native lock key"));
+                        meta.lore(List.of(Component.text("Private lock owner")));
+                        meta.getPersistentDataContainer().set(new NamespacedKey(this, "lock_owner"), PersistentDataType.STRING, "original-owner");
+                        meta.getPersistentDataContainer().set(new NamespacedKey(this, "lock_wide"), PersistentDataType.LONG, 9007199254741111L);
+                        exactKey.setItemMeta(meta);
+                    }
+                    for (int index = 0; index < parts.size(); index++) {
+                        var state = (org.bukkit.block.Chest) parts.get(index).getState();
+                        if (mode.startsWith("item_")) state.setLockItem(exactKey);
+                        else {
+                            String name = switch (mode) {
+                                case "legacy_name", "pair_equal_legacy" -> "Dolly native lock key";
+                                case "pair_different_legacy" -> index == 0 ? "Dolly native lock key" : "Other half key";
+                                case "pair_locked_unlocked" -> index == 0 ? "Dolly native lock key" : null;
+                                case "pair_unlocked_locked" -> index == 0 ? null : "Dolly native lock key";
+                                default -> null;
+                            };
+                            writeNativeChestLock(state, name);
+                        }
+                        state.customName(Component.text("Native Dolly guard " + mode));
+                        check.that(state.update(true, false), mode + ": source half " + index + " state committed");
+                        var inventory = ((org.bukkit.block.Chest) parts.get(index).getState()).getBlockInventory();
+                        inventory.setItem(0, rich(Material.DIAMOND, 19 + index, "dolly-guard-content-" + mode + "-" + index));
+                        inventory.setItem(8, rich(Material.EMERALD, 7 + index, "dolly-guard-unrelated-" + mode + "-" + index));
+                    }
+                    check.that(((org.bukkit.block.Chest) parts.getFirst().getState()).getInventory().getSize() == (pair ? 54 : 27),
+                            mode + ": actual native single/double chest topology is present");
+                    Map<String, ItemStack> keys = new LinkedHashMap<>();
+                    keys.put("exact", exactKey.clone());
+                    keys.put("wrong_material_same_components", exactKey.withType(Material.DIRT));
+                    ItemStack otherOwner = exactKey.clone();
+                    var ownerMeta = otherOwner.getItemMeta();
+                    ownerMeta.getPersistentDataContainer().set(new NamespacedKey(this, "lock_owner"), PersistentDataType.STRING, "foreign-owner");
+                    otherOwner.setItemMeta(ownerMeta); keys.put("different_owner", otherOwner);
+                    keys.put("legacy_named_diamond", dollyLegacyKey("Dolly native lock key"));
+                    keys.put("legacy_named_dirt", dollyLegacyKey("Dolly native lock key").withType(Material.DIRT));
+                    keys.put("other_half_key", dollyLegacyKey("Other half key"));
+                    keys.put("plain_diamond", new ItemStack(Material.DIAMOND));
+                    keys.put("unrelated_dirt", new ItemStack(Material.DIRT));
+                    keys.put("empty_hand", new ItemStack(Material.AIR));
+                    List<Map<String, Object>> before = new ArrayList<>();
+                    for (Block part : parts) before.add(dollyLockPart(part, keys));
+                    if (mode.startsWith("item_")) {
+                        Map<?, ?> sourceTruth = (Map<?, ?>) before.getFirst().get("truth");
+                        check.that(Boolean.TRUE.equals(before.getFirst().get("locked"))
+                                        && Boolean.TRUE.equals(sourceTruth.get("exact"))
+                                        && Boolean.FALSE.equals(sourceTruth.get("wrong_material_same_components"))
+                                        && Boolean.FALSE.equals(sourceTruth.get("unrelated_dirt"))
+                                        && Boolean.FALSE.equals(sourceTruth.get("empty_hand")),
+                                mode + ": valid native item lock accepts its exact key and refuses wrong material, unrelated dirt and empty hand");
+                        if (mode.contains("_pdc")) check.that(Boolean.FALSE.equals(sourceTruth.get("different_owner")),
+                                mode + ": valid native rich lock refuses the same item with a different typed owner");
+                    }
+                    List<String> messages = new ArrayList<>();
+                    java.util.UUID fixturePlayer = java.util.UUID.randomUUID();
+                    org.bukkit.entity.Player player = (org.bukkit.entity.Player) java.lang.reflect.Proxy.newProxyInstance(
+                            org.bukkit.entity.Player.class.getClassLoader(), new Class<?>[] {org.bukkit.entity.Player.class},
+                            (proxy, method, args) -> switch (method.getName()) {
+                                case "getUniqueId" -> fixturePlayer;
+                                case "getName" -> "DollyLockFixture";
+                                case "getWorld" -> world;
+                                case "getLocation" -> location.clone();
+                                case "isOnline", "isValid", "isOp", "hasPermission" -> true;
+                                case "sendMessage" -> { messages.add(Arrays.toString(args)); yield null; }
+                                case "hashCode" -> fixturePlayer.hashCode();
+                                case "equals" -> proxy == args[0];
+                                case "toString" -> "DollyLockFixture";
+                                default -> throw new UnsupportedOperationException("Unexpected Dolly fixture Player call " + method.getName());
+                            });
+                    String restoredLock = readNativeChestLock((org.bukkit.block.Chest) parts.getFirst().getState());
+                    boolean allRepresentable = true;
+                    for (Block part : parts) allRepresentable &= Boolean.TRUE.equals(guard.invoke(null,
+                            (org.bukkit.block.Chest) part.getState(), restoredLock));
+                    check.that(allRepresentable == allowed, mode + ": actual primary-string snapshot guard returns the expected result");
+                    for (Block clicked : parts) {
+                        check.that(Boolean.TRUE.equals(pickup.invoke(dolly, clicked, player)) == allowed,
+                                mode + ": actual pickup preflight from each clicked half accepts only a lossless restore");
+                    }
+                    if (!allowed) check.that(!messages.isEmpty(), mode + ": refused pickup provides a player-visible explanation");
+                    List<Map<String, Object>> after = new ArrayList<>();
+                    for (Block part : parts) after.add(dollyLockPart(part, keys));
+                    check.that(before.equals(after), mode + ": admission check preserves every source half, exact contents and native lock predicate");
+
+                    org.bukkit.inventory.Inventory nativeDolly = Bukkit.createInventory(null, 9);
+                    nativeDolly.setItem(0, nativeCopy(dolly.getItem()));
+                    ItemStack carried = nativeDolly.getItem(0);
+                    var carriedMeta = carried.getItemMeta();
+                    carriedMeta.getPersistentDataContainer().set(new NamespacedKey(this, "dolly_guard_owner"), PersistentDataType.STRING, "guard-owner");
+                    carriedMeta.getPersistentDataContainer().set(new NamespacedKey(this, "dolly_guard_wide"), PersistentDataType.LONG, 9007199254741111L);
+                    carriedMeta.getPersistentDataContainer().set(new NamespacedKey(this, "dolly_guard_bytes"), PersistentDataType.BYTE_ARRAY, new byte[] {0, 1, -1, 7});
+                    carried.setItemMeta(carriedMeta);
+                    String beforeDolly = Base64.getEncoder().encodeToString(carried.serializeAsBytes());
+                    List<Map<String, Object>> restoredParts = new ArrayList<>();
+                    if (allowed) {
+                        List<Block> targets = dollyFixtureBlocks(location.clone().add(0, 0, 5), pair);
+                        save.invoke(dolly, carried, Material.TRAPPED_CHEST, pair ? Material.TRAPPED_CHEST : null,
+                                restoredLock, "Native Dolly guard " + mode);
+                        String storedDolly = Base64.getEncoder().encodeToString(carried.serializeAsBytes());
+                        restore.invoke(dolly, carried, targets.getFirst(), pair ? targets.get(1) : null);
+                        check.that(storedDolly.equals(Base64.getEncoder().encodeToString(carried.serializeAsBytes())),
+                                mode + ": allowed legacy restorer does not mutate the carried Dolly bytes");
+                        for (int index = 0; index < targets.size(); index++) {
+                            var target = (org.bukkit.block.Chest) targets.get(index).getState();
+                            target.getBlockInventory().setContents(decodeItems(before.get(index).get("contents")));
+                            Map<String, Object> restoredPart = dollyLockPart(targets.get(index), keys);
+                            restoredParts.add(restoredPart);
+                            check.that(before.get(index).get("truth").equals(restoredPart.get("truth")),
+                                    mode + ": allowed legacy restoration preserves each half's actual key acceptance rules");
+                            check.that(before.get(index).get("contents").equals(restoredPart.get("contents")),
+                                    mode + ": independent restored content fixture retains exact amounts and typed metadata");
+                        }
+                    } else {
+                        check.that(beforeDolly.equals(Base64.getEncoder().encodeToString(carried.serializeAsBytes())),
+                                mode + ": refused fixture leaves the Dolly item exact and never invokes its writer/restorer");
+                        check.that(location.clone().add(0, 0, 5).getBlock().getType().isAir(),
+                                mode + ": refused fixture creates no destination chest");
+                    }
+                    checkDollyOwner(check, carried, mode);
+                    Map<String, Object> fixture = new LinkedHashMap<>();
+                    fixture.put("mode", mode); fixture.put("allowed", allowed); fixture.put("source_parts", before);
+                    fixture.put("restored_parts", restoredParts);
+                    Map<String, String> keyBytes = new LinkedHashMap<>();
+                    for (var entry : keys.entrySet()) keyBytes.put(entry.getKey(), entry.getValue().getType().isAir() ? ""
+                            : Base64.getEncoder().encodeToString(entry.getValue().serializeAsBytes()));
+                    fixture.put("keys", keyBytes);
+                    fixture.put("dolly", Base64.getEncoder().encodeToString(carried.serializeAsBytes()));
+                    ItemStack imported = nativeCopy(carried);
+                    fixture.put("dolly_imported", Base64.getEncoder().encodeToString(imported.serializeAsBytes()));
+                    fixture.put("dolly_import_equals", carried.equals(imported));
+                    fixture.put("messages", messages);
+                    fixtures.add(fixture);
+                }
+                writeJson(getDataFolder().toPath().resolve("dolly-lock-guard-fixtures.json"), fixtures);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Native Dolly lock guard fixture unavailable", failure);
+            }
+            check.note("Actual private admission and representability checks; synthetic Player has no external protection modules. Positive destination contents are independent cloned fixtures, not a connected-player transfer. Reflection observes predicates only; production uses public snapshots. Scope is lock preservation, not complete arbitrary TileState movement.");
+            return check;
+        });
+    }
+
+    private Map<String, Object> dollyLockPart(Block block, Map<String, ItemStack> keys) throws ReflectiveOperationException {
+        var state = (org.bukkit.block.Chest) block.getState();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("x", block.getX()); result.put("y", block.getY()); result.put("z", block.getZ());
+        result.put("material", block.getType().name()); result.put("block_data", block.getBlockData().getAsString());
+        result.put("locked", state.isLocked()); result.put("legacy_lock", readNativeChestLock(state));
+        result.put("truth", dollyLockTruth(state, keys)); result.put("chest_bytes", dollyChestBytes(state));
+        result.put("contents", encodeItems(state.getBlockInventory().getContents()));
+        return result;
+    }
+
+    private void checkDollyOwner(Check check, ItemStack item, String mode) {
+        var pdc = item.getItemMeta().getPersistentDataContainer();
+        check.that(item.getType() == Material.MINECART && item.getAmount() == 1
+                        && "guard-owner".equals(pdc.get(new NamespacedKey(this, "dolly_guard_owner"), PersistentDataType.STRING))
+                        && Long.valueOf(9007199254741111L).equals(pdc.get(new NamespacedKey(this, "dolly_guard_wide"), PersistentDataType.LONG))
+                        && Arrays.equals(new byte[] {0, 1, -1, 7}, pdc.get(new NamespacedKey(this, "dolly_guard_bytes"), PersistentDataType.BYTE_ARRAY))
+                        && "DOLLY".equals(Slimefun.getItemDataService().getItemData(item.getItemMeta()).orElse(null)),
+                mode + ": Dolly identity, quantity and STRING/LONG/BYTE_ARRAY owner data remain exact");
+    }
+
+    private CompletableFuture<Void> readDollyLockPreservation() {
+        return owner(() -> {
+            try {
+                Type type = new TypeToken<List<Map<String, Object>>>() {}.getType();
+                List<Map<String, Object>> fixtures = JSON.fromJson(Files.readString(getDataFolder().toPath()
+                        .resolve("dolly-lock-guard-fixtures.json")), type);
+                if (fixtures == null || fixtures.size() != 10) throw new IllegalStateException("Expected all ten Dolly lock guard fixtures");
+                for (Map<String, Object> fixture : fixtures) {
+                    Check check = new Check();
+                    String mode = (String) fixture.get("mode");
+                    Map<String, ItemStack> keys = new LinkedHashMap<>();
+                    for (var entry : ((Map<?, ?>) fixture.get("keys")).entrySet()) keys.put((String) entry.getKey(),
+                            ((String) entry.getValue()).isEmpty() ? new ItemStack(Material.AIR)
+                                    : ItemStack.deserializeBytes(Base64.getDecoder().decode((String) entry.getValue())));
+                    for (String collection : List.of("source_parts", "restored_parts")) {
+                        for (Object part : (List<?>) fixture.get(collection)) {
+                            var expected = (Map<?, ?>) part;
+                            Location location = new Location(world, ((Number) expected.get("x")).intValue(),
+                                    ((Number) expected.get("y")).intValue(), ((Number) expected.get("z")).intValue());
+                            holdChunk(location);
+                            Map<String, Object> actual = dollyLockPart(location.getBlock(), keys);
+                            for (String field : List.of("material", "block_data", "locked", "legacy_lock", "truth", "chest_bytes", "contents"))
+                                check.that(java.util.Objects.equals(expected.get(field), actual.get(field)),
+                                        mode + ": " + collection + " exact " + field + " survives separate-JVM restart");
+                        }
+                    }
+                    ItemStack carried = ItemStack.deserializeBytes(Base64.getDecoder().decode((String) fixture.get("dolly")));
+                    checkDollyOwner(check, carried, mode + " restart");
+                    // Preserve and report both encodings without claiming that a
+                    // native import guarantees byte-order-stable NBT serialization.
+                    check.that(Boolean.TRUE.equals(fixture.get("dolly_import_equals")),
+                            mode + ": native Dolly import preserves all item metadata equality");
+                    check.note("Opaque saved Dolly bytes are retained in the receipt; decoded typed owner/identity fields are checked separately from NBT encoding order.");
+                    results.add(check.result("restart-dolly-lock-guard-" + mode));
+                }
+                return (Void) null;
+            } catch (ReflectiveOperationException | java.io.IOException failure) {
+                throw new IllegalStateException("Native Dolly guard restart unavailable", failure);
+            }
         });
     }
 
@@ -3073,6 +3364,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
         }
         chain = chain.thenCompose(v -> readVirtualBarrelPhysicalTransfers());
         chain = chain.thenCompose(v -> readFoundryIgnition());
+        chain = chain.thenCompose(v -> readDollyLockPreservation());
         // Require the synthetic invalid-reserve Doctor fixture to remain intact
         // in a newly started Paper JVM, then repeat the real repair operation.
         // Neither an empty display nor a successful restart proves a zero reserve.
