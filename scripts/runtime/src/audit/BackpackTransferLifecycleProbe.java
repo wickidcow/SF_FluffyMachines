@@ -135,6 +135,7 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
                 new Scenario("barrel-native-input-consumption", this::barrelNativeInputConsumption),
                 new Scenario("barrel-native-virtual-replacement", this::barrelNativeVirtualReplacement),
                 new Scenario("barrel-quick-withdraw-two-outputs", this::barrelQuickWithdrawTwoOutputs),
+                new Scenario("barrel-break-drop-conservation", this::barrelBreakDropConservation),
                 new Scenario("barrel-native-unsafe-state-reason", this::barrelNativeUnsafeStateReason),
                 new Scenario("barrel-doctor-invalid-count-preserved", this::barrelDoctorInvalidCountPreserved),
                 new Scenario("watering-can-native-charge-parity", this::wateringCanNativeChargeParity),
@@ -1276,6 +1277,118 @@ public final class BackpackTransferLifecycleProbe extends JavaPlugin {
             check.note("Actual production SaplingGrowth.applyModernBoneMeal on Paper OAK_SAPLING. "
                     + "This checks non-destructive native execution, not guaranteed random growth, "
                     + "connected-player protection, or ExoticGarden hooks.");
+            return check;
+        });
+    }
+
+    /**
+     * Invoke the real addon break handler on native Paper without removing the block
+     * through the core listener. A cancelled spawn must not debit the physical slot
+     * or saved reserve; a partially delivered break must leave the block intact.
+     */
+    private CompletableFuture<Check> barrelBreakDropConservation() {
+        return owner(() -> {
+            Check check = new Check();
+            SlimefunItem sfBarrel = SlimefunItem.getById("SMALL_FLUFFY_BARREL");
+            SlimefunItem sfMaterial = SlimefunItem.getById("REINFORCED_PLATE");
+            if (!(sfBarrel instanceof Barrel barrel) || sfMaterial == null)
+                throw new IllegalStateException("Production barrel break fixture unavailable");
+            io.github.thebusybiscuit.slimefun4.core.handlers.BlockBreakHandler handler;
+            try {
+                Method factory = Barrel.class.getDeclaredMethod("onBreak");
+                factory.setAccessible(true);
+                handler = (io.github.thebusybiscuit.slimefun4.core.handlers.BlockBreakHandler)
+                        factory.invoke(barrel);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Cannot invoke production barrel break handler", failure);
+            }
+            ItemStack template = sfMaterial.getItem().clone();
+            template.setAmount(1);
+            for (String source : List.of("reserve", "output", "input", "partial-reserve")) {
+                for (boolean reject : new boolean[] {false, true}) {
+                    String label = source + (reject ? " rejected" : " accepted");
+                    fixtureNumber++;
+                    Location loc = new Location(world, 1536 + fixtureNumber * 128, 64, 1536);
+                    Chunk chunk = holdChunk(loc);
+                    blocks.getChunkData(chunk);
+                    Block block = loc.getBlock();
+                    block.setType(sfBarrel.getItem().getType(), false);
+                    SlimefunBlockData data = blocks.createBlock(loc, sfBarrel.getId());
+                    BlockMenu menu = data.getBlockMenu();
+                    if (menu == null || !data.isDataLoaded())
+                        throw new IllegalStateException("Native break menu unavailable");
+                    int total = source.equals("partial-reserve") ? 70 : 13;
+                    int slot = source.equals("output") ? 25 : source.equals("input") ? 20 : -1;
+                    barrel.setStored(block, slot < 0 ? total : 0);
+                    menu.replaceExistingItem(31, Utils.keyItem(template));
+                    ItemStack stack = template.clone();
+                    stack.setAmount(total);
+                    if (slot >= 0) menu.replaceExistingItem(slot, stack.clone());
+                    check.that(barrel.visibleContents(block).safe(), label + ": initial barrel is safe");
+                    org.bukkit.entity.Player player = (org.bukkit.entity.Player)
+                            java.lang.reflect.Proxy.newProxyInstance(
+                                    org.bukkit.entity.Player.class.getClassLoader(),
+                                    new Class<?>[] {org.bukkit.entity.Player.class},
+                                    (proxy, method, arguments) -> switch (method.getName()) {
+                                        case "getNearbyEntities" -> new ArrayList<>(world.getNearbyEntities(
+                                                loc, 5, 5, 5));
+                                        case "getWorld" -> world;
+                                        case "getLocation" -> loc.clone();
+                                        case "sendMessage" -> null;
+                                        default -> throw new UnsupportedOperationException(
+                                                "Unexpected break fixture player method: " + method.getName());
+                                    });
+                    List<org.bukkit.entity.Item> attempts = new ArrayList<>();
+                    org.bukkit.event.Listener listener = new org.bukkit.event.Listener() {};
+                    getServer().getPluginManager().registerEvent(
+                            org.bukkit.event.entity.ItemSpawnEvent.class, listener,
+                            org.bukkit.event.EventPriority.HIGHEST, (ignored, event) -> {
+                                var spawn = (org.bukkit.event.entity.ItemSpawnEvent) event;
+                                Location at = spawn.getLocation();
+                                if (at.getWorld() != world || at.distanceSquared(loc) > 16
+                                        || !template.isSimilar(spawn.getEntity().getItemStack())) return;
+                                attempts.add(spawn.getEntity());
+                                if (reject && (!source.equals("partial-reserve") || attempts.size() > 1))
+                                    spawn.setCancelled(true);
+                            }, this, false);
+                    try {
+                        var event = new org.bukkit.event.block.BlockBreakEvent(block, player);
+                        handler.onPlayerBreak(event, sfBarrel.getItem().clone(), new ArrayList<>());
+                        long live = attempts.stream().filter(e -> e.isValid() && !e.isDead())
+                                .mapToLong(e -> e.getItemStack().getAmount()).sum();
+                        ItemStack remaining = slot < 0 ? null : menu.getItemInSlot(slot);
+                        int retained = slot < 0 ? barrel.getStored(block)
+                                : remaining == null || remaining.getType().isAir() ? 0 : remaining.getAmount();
+                        int expectedLive = reject ? (source.equals("partial-reserve") ? 64 : 0) : total;
+                        check.that(!attempts.isEmpty(), label + ": actual native spawn attempted");
+                        check.that(live == expectedLive, label + ": exact live delivery");
+                        check.that(retained == total - expectedLive, label + ": exact retained quantity");
+                        check.that(live + retained == total, label + ": conservation");
+                        check.that(event.isCancelled() == reject, label + ": retain block only on incomplete delivery");
+                        for (org.bukkit.entity.Item entity : attempts) {
+                            if (entity.isValid() && !entity.isDead()) {
+                                ItemStack expected = template.clone();
+                                expected.setAmount(entity.getItemStack().getAmount());
+                                check.that(Arrays.equals(expected.serializeAsBytes(),
+                                        entity.getItemStack().serializeAsBytes()), label + ": exact live item bytes");
+                            }
+                        }
+                        if (remaining != null && retained > 0) {
+                            ItemStack expected = template.clone();
+                            expected.setAmount(retained);
+                            check.that(Arrays.equals(expected.serializeAsBytes(), remaining.serializeAsBytes()),
+                                    label + ": exact retained physical bytes");
+                        }
+                    } finally {
+                        org.bukkit.event.HandlerList.unregisterAll(listener);
+                        for (org.bukkit.entity.Item entity : attempts) {
+                            if (entity.isValid()) entity.remove();
+                        }
+                    }
+                }
+            }
+            check.note("Direct production break handler with synthetic Player; native spawn events, "
+                    + "real persistent BlockMenu, not connected-player or core block removal proof.");
             return check;
         });
     }

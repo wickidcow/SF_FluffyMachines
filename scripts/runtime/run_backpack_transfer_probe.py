@@ -49,7 +49,7 @@ EXPECTED_CASES = NEGATIVE_CONTROLS | ORDINARY_CONTROLS | {
     "barrel-native-virtual-replacement", "barrel-slimefun-cargo-metadata",
     "barrel-canonical-presentation-self-heal", "barrel-historical-item-nonmerge",
     "barrel-cargo-restart-write", "barrel-actual-cargo-network",
-    "barrel-quick-withdraw-two-outputs", "watering-can-native-charge-parity",
+    "barrel-quick-withdraw-two-outputs", "barrel-break-drop-conservation", "watering-can-native-charge-parity",
     "watering-can-real-paper-sapling", "barrel-native-unsafe-state-reason",
     "barrel-doctor-invalid-count-preserved"}
 EXPECTED_RESTART_CASES = {f"restart-{identity}-BACKPACK_{machine}"
