@@ -130,13 +130,52 @@ initial energy remains unchanged. The eight crafting refusal controls, all 18
 sprinkler/bench controls and all 34 restart controls must pass. This mode cannot
 be accepted by the fixed release gate.
 
-The recorded shared `getCapacity()` values remain a diagnostic. Core's current
-`EnergyNetComponent.getCapacityLong()` has no location argument; different
-physical benches still cannot report independent upgrade capacities through
-that interface. This test does not resolve that separate core API requirement.
-Changing a global maximum and clamping a later per-location write could discard
-energy that the regulator already allocated, so it is not an acceptable
-substitute for the paired API and allocation proof.
+The recorded shared `getCapacity()` values remain a diagnostic. On older cores
+such as v4.1.83, `EnergyNetComponent.getCapacityLong()` has no location argument;
+different physical benches still cannot report independent upgrade capacities
+through that interface. The retained no-argument bridge preserves high-tier
+startup and the earlier per-tick cost repair, but does not fix mixed-tier
+regulator allocation on those cores. Changing a global maximum and clamping a
+later per-location write could discard energy that the regulator already
+allocated, so it is not a substitute for the paired API and allocation proof.
+
+## Paired location-aware capacity
+
+The bench also implements the two location-aware hooks introduced by
+[Slimefun Legacy #691](https://github.com/wickidcow/Slimefun-Legacy/pull/691):
+`getCapacityLong(Location, ASlimefunDataContainer)` and
+`isChargeable(Location, ASlimefunDataContainer)`. Both use only the supplied
+container's saved tier, with no cache lookup or shared last-ticked tier. A loaded,
+nonremoved tier from 0 through 100 has capacity `128 * (tier + 1)` joules.
+Missing, unreadable, out-of-range, unloaded or removed data exposes zero capacity
+and is not chargeable. These reads never normalize or rewrite a saved tier or
+historical energy string. An upgrade is visible to the next local-capacity read
+without first ticking that bench.
+
+The methods omit `@Override` so the same source can compile against older API
+versions. The no-argument capacity/consumption bridge is retained for those
+versions; modern allocation must use the paired location-aware core routes.
+`AdvancedChargingBenchLocationCapacityTest` exercises the production hooks and
+tick admission with controlled storage and a real in-memory data container.
+It does not replace native allocation or restart acceptance.
+
+The paired native fixture lives in Slimefun Legacy at
+`scripts/runtime/energy_location_capacity`. Its fixed mode requires the actual
+registered bench override, both mixed-tier tick orders, uniform-tier controls,
+historical consumer/source balances, exact item-charge costs, complete typed
+menus, and passive plus active replay after a new JVM starts. The original
+older-core baseline remains a separate witness with three known failures.
+Qualification must name the exact paired core/addon sources and JAR hashes;
+passing this addon's older-core energy fixture alone cannot qualify the new
+regulator-capacity behavior.
+
+Invalid-tier cases check raw stored energy separately from the public readable
+charge. An older core reads the preserved 2,000 J; the paired location-aware
+core exposes zero usable charge for an invalid tier while retaining the exact
+saved `2000` string. Both contracts require unchanged storage and menus before
+and after the tick and a fresh JVM restart. The harness records which public
+core admission API is present; receipt validation rejects changed raw balances,
+wrong read values, or inconsistent API modes across those four cases.
 
 ## Running
 

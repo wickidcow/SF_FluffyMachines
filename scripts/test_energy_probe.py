@@ -13,7 +13,7 @@ probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
 
 
-def receipts(mode="fixed"):
+def receipts(mode="fixed", local_admission=False):
     cases = probe.expected_cases(mode)
     failed = (probe.NEGATIVE_CONTROLS if mode == "baseline" else
               probe.CRAFTING_NEGATIVE_CONTROLS if mode == "crafting-baseline" else set())
@@ -46,6 +46,16 @@ def receipts(mode="fixed"):
                    "assertions": [{"detail": "Native persistence assertion", "passed": True}]}
                   for name in sorted(probe.expected_restart_cases(mode))],
     }
+    if mode != "baseline":
+        readable = 0 if local_admission else 2000
+        for row in seed["cases"]:
+            if row["name"] in probe.REFUSAL_CONTROLS:
+                row["observation"] = {"location_aware_admission": local_admission,
+                                      "readable_energy_before": readable, "energy_after": readable,
+                                      "raw_energy_before": "2000", "raw_energy_after": "2000"}
+        for row in restarted["cases"]:
+            if row["name"] in {"restart-" + name for name in probe.REFUSAL_CONTROLS}:
+                row["observation"] = {"energy": readable, "raw_energy": "2000"}
     return seed, restarted
 
 
@@ -84,6 +94,35 @@ class NativeEnergyReceiptTests(unittest.TestCase):
                 seed["cases"] = [row for row in seed["cases"] if row["name"] != name]
                 restarted["cases"] = [row for row in restarted["cases"] if row["name"] != "restart-" + name]
                 self.assertFalse(self.accepted(seed, restarted))
+
+    def test_invalid_tiers_preserve_raw_charge_under_both_core_read_contracts(self):
+        for local in (False, True):
+            for mode in ("fixed", "crafting-baseline"):
+                self.assertTrue(self.accepted(*receipts(mode, local), mode=mode))
+
+    def test_lost_raw_energy_cannot_hide_behind_a_disabled_read(self):
+        for local in (False, True):
+            for phase, key in ((0, "raw_energy_before"), (0, "raw_energy_after"), (1, "raw_energy")):
+                for value in (None, "0", "02000", 2000):
+                    reports = receipts(local_admission=local)
+                    name = "bench-tier-missing" if phase == 0 else "restart-bench-tier-missing"
+                    row = next(row for row in reports[phase]["cases"] if row["name"] == name)
+                    row["observation"][key] = value
+                    self.assertFalse(self.accepted(*reports))
+
+    def test_wrong_or_inconsistent_core_read_admission_is_rejected(self):
+        for local in (False, True):
+            for phase, key in ((0, "readable_energy_before"), (0, "energy_after"), (1, "energy")):
+                reports = receipts(local_admission=local)
+                name = "bench-tier-missing" if phase == 0 else "restart-bench-tier-missing"
+                row = next(row for row in reports[phase]["cases"] if row["name"] == name)
+                row["observation"][key] = 2000 if local else 0
+                self.assertFalse(self.accepted(*reports))
+            for value in (None, 1, "true", not local):
+                reports = receipts(local_admission=local)
+                row = next(row for row in reports[0]["cases"] if row["name"] == "bench-tier-missing")
+                row["observation"]["location_aware_admission"] = value
+                self.assertFalse(self.accepted(*reports))
 
     def test_empty_nonboolean_or_inconsistent_assertions_are_rejected(self):
         for phase in (0, 1):
