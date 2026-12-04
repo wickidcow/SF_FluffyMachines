@@ -20,6 +20,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
@@ -78,8 +84,67 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
     private static final class Active {
         Scenario scenario; Player player; Map<String, Object> fixture, before;
         ItemStack captured; Object originalNative; int events, monitorTick = -1;
-        boolean pendingAtMonitor, resolving; BukkitTask poll;
+        boolean pendingAtMonitor, resolving; BukkitTask poll, arming;
+        ReadBarrier readBarrier;
         Map<String, Object> eventObservation = new LinkedHashMap<>();
+    }
+
+    /** Occupies the existing readers without replacing an executor, cache, future or stored value. */
+    private static final class ReadBarrier {
+        final ThreadPoolExecutor executor;
+        final int workers;
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger entered = new AtomicInteger(), exited = new AtomicInteger();
+        final AtomicBoolean timedOut = new AtomicBoolean(), interrupted = new AtomicBoolean();
+        final java.util.Set<String> threads = ConcurrentHashMap.newKeySet();
+        final long startedNanos = System.nanoTime();
+        long armedNanos, monitorNanos, releasedNanos;
+        int armedTick = -1, monitorTick = -1, releaseTick = -1, queuedBefore = -1, queuedAtMonitor = -1;
+        boolean releasedNormally;
+
+        ReadBarrier(ThreadPoolExecutor executor) {
+            this.executor = executor;
+            workers = executor.getMaximumPoolSize();
+            require(workers > 0 && workers <= 16 && executor.getCorePoolSize() == workers,
+                    "Known bounded fixed native read pool required");
+        }
+
+        void arm() {
+            try {
+                for (int i = 0; i < workers; i++) executor.execute(() -> {
+                    threads.add(Thread.currentThread().getName()); entered.incrementAndGet();
+                    try {
+                        if (!release.await(30, TimeUnit.SECONDS)) timedOut.set(true);
+                    } catch (InterruptedException failure) {
+                        interrupted.set(true); Thread.currentThread().interrupt();
+                    } finally { exited.incrementAndGet(); }
+                });
+            } catch (RuntimeException failure) { release.countDown(); throw failure; }
+        }
+
+        void requireHealthy() {
+            require(!timedOut.get() && !interrupted.get()
+                    && System.nanoTime() - startedNanos < TimeUnit.SECONDS.toNanos(20),
+                    "Read barrier timed out or was interrupted");
+        }
+
+        void requireHeld() {
+            requireHealthy();
+            require(entered.get() == workers && exited.get() == 0 && release.getCount() == 1,
+                    "Every actual read worker must still be held");
+        }
+
+        Map<String, Object> receipt() {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("executor_class", executor.getClass().getName()); r.put("workers", workers);
+            r.put("entered", entered.get()); r.put("exited", exited.get());
+            r.put("threads", threads.stream().sorted().toList());
+            r.put("armed_tick", armedTick); r.put("monitor_tick", monitorTick); r.put("release_tick", releaseTick);
+            r.put("armed_nanos", armedNanos); r.put("monitor_nanos", monitorNanos); r.put("released_nanos", releasedNanos);
+            r.put("queued_before", queuedBefore); r.put("queued_at_monitor", queuedAtMonitor);
+            r.put("released_normally", releasedNormally); r.put("timed_out", timedOut.get()); r.put("interrupted", interrupted.get());
+            return r;
+        }
     }
 
     @Override public void onEnable() {
@@ -99,7 +164,10 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
             getLogger().info("DOLLY_CONNECTED_PROBE_READY " + phase);
         } catch (Throwable failure) { fail(failure); }
     }
-    @Override public void onDisable() { for (World w : Bukkit.getWorlds()) w.removePluginChunkTickets(this); }
+    @Override public void onDisable() {
+        releaseBarriers();
+        for (World w : Bukkit.getWorlds()) w.removePluginChunkTickets(this);
+    }
     @EventHandler(priority = EventPriority.MONITOR)
     public void joined(PlayerJoinEvent event) {
         lifecycle("join", event.getPlayer());
@@ -251,7 +319,24 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
         ready.put("direction", face == BlockFace.UP ? 1 : 3); ready.put("pid", ProcessHandle.current().pid());
         ready.put("cursor", face == BlockFace.UP ? List.of(0.5, 1.0, 0.5) : List.of(0.5, 0.5, 1.0));
         ready.put("before", a.before); ready.put("usable", dolly.canUse(p, false));
-        write(phase + "-ready-" + s.id + ".json", ready);
+        if (List.of("place", "reuse", "replace").contains(phase)) {
+            var controller = Slimefun.getDatabaseManager().getProfileDataController();
+            Field field = controller.getClass().getSuperclass().getDeclaredField("readExecutor"); field.setAccessible(true);
+            require(field.get(controller) instanceof ThreadPoolExecutor, "Actual native read executor required");
+            a.readBarrier = new ReadBarrier((ThreadPoolExecutor) field.get(controller));
+            a.readBarrier.arm();
+            a.arming = Bukkit.getScheduler().runTaskTimer(this, () -> {
+                try {
+                    ReadBarrier b = a.readBarrier; b.requireHealthy();
+                    if (b.armedTick >= 0) return;
+                    if (b.entered.get() != b.workers) return;
+                    b.requireHeld(); require(b.executor.getQueue().isEmpty(), "Native reader queue must be idle before the click");
+                    b.armedTick = Bukkit.getCurrentTick(); b.armedNanos = System.nanoTime();
+                    // The client receives readiness only once every real reader is occupied.
+                    write(phase + "-ready-" + s.id + ".json", ready);
+                } catch (Throwable failure) { fail(failure); }
+            }, 1L, 1L);
+        } else write(phase + "-ready-" + s.id + ".json", ready);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -261,6 +346,13 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
         try {
             require(e.getHand() == (a.scenario.offhand ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND), "Actual packet used expected hand");
             require(++a.events == 1, "One actual interaction admitted per fixture stage");
+            if (a.readBarrier != null) {
+                a.readBarrier.requireHeld();
+                require(a.readBarrier.armedTick >= 0, "Read barrier armed before actual interaction");
+                a.readBarrier.queuedBefore = a.readBarrier.executor.getQueue().size();
+                require(a.readBarrier.queuedBefore == 0, "No unrelated queued reader before connected click");
+                require(!cached((String) a.fixture.get("backpack_uuid")), "Backpack remains cold at connected click");
+            }
             a.captured = e.getItem(); Object handle = nativeHandle(a.captured);
             a.eventObservation.put("event_item_class", a.captured.getClass().getName());
             a.eventObservation.put("event_native_is_original", handle == a.originalNative);
@@ -269,6 +361,7 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
             a.eventObservation.put("native_identity", System.identityHashCode(handle));
             a.eventObservation.put("online", e.getPlayer().isOnline()); a.eventObservation.put("connected", e.getPlayer().isConnected());
             a.eventObservation.put("hand", e.getHand().name()); a.eventObservation.put("tick_before", Bukkit.getCurrentTick());
+            a.eventObservation.put("nanos_before", System.nanoTime());
             a.eventObservation.put("item_before", enc(a.captured));
         } catch (Throwable failure) { fail(failure); }
     }
@@ -281,9 +374,32 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
             a.eventObservation.put("use_item", e.useItemInHand().name()); a.eventObservation.put("use_block", e.useInteractedBlock().name());
             a.eventObservation.put("operation_pending_at_monitor", operationPending(a.player));
             a.eventObservation.put("pending_at_monitor", a.pendingAtMonitor); a.eventObservation.put("monitor_snapshot", snapshot(a));
+            if (a.readBarrier != null) {
+                ReadBarrier b = a.readBarrier; b.requireHeld(); b.monitorTick = a.monitorTick; b.monitorNanos = System.nanoTime();
+                b.queuedAtMonitor = b.executor.getQueue().size();
+                a.eventObservation.put("read_barrier_held_at_monitor", true);
+                a.eventObservation.put("backpack_cold_at_monitor", !cached((String) a.fixture.get("backpack_uuid")));
+                require(b.queuedAtMonitor > b.queuedBefore && a.pendingAtMonitor && operationPending(a.player)
+                        && Boolean.TRUE.equals(a.eventObservation.get("backpack_cold_at_monitor")),
+                        "Actual cold Dolly read must be pending behind the causal barrier");
+                // Packet dispatch can precede this tick's scheduler heartbeat; a zero-delay task
+                // may still observe the event tick. Two scheduler ticks preserve a strict boundary.
+                Bukkit.getScheduler().runTaskLater(this, () -> {
+                    try {
+                        b.requireHeld(); require(Bukkit.getCurrentTick() > b.monitorTick
+                                && !effectComplete(a) && operationPending(a.player), "Release follows genuine pending interaction");
+                        b.releaseTick = Bukkit.getCurrentTick(); b.releasedNanos = System.nanoTime(); b.releasedNormally = true;
+                        b.release.countDown(); a.arming.cancel();
+                    } catch (Throwable failure) { fail(failure); }
+                }, 2L);
+            }
             a.poll = Bukkit.getScheduler().runTaskTimer(this, () -> {
                 try {
                     require(Bukkit.getCurrentTick() - a.monitorTick < 240, "Dolly completion within bounded native wait");
+                    if (a.readBarrier != null) {
+                        require(!a.readBarrier.timedOut.get() && !a.readBarrier.interrupted.get(), "Barrier completed normally");
+                        if (a.readBarrier.exited.get() != a.readBarrier.workers) return;
+                    }
                     if (!a.resolving && effectComplete(a)) {
                         String id = PlayerBackpack.getBackpackUUID(a.player.getInventory().getItem(a.scenario.slot()).getItemMeta()).orElseThrow();
                         if (!savePending(id)) { a.resolving = true; a.poll.cancel(); resolveAndComplete(a); }
@@ -366,6 +482,8 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
         report.put("case", s.id); report.put("phase", phase); report.put("pid", ProcessHandle.current().pid());
         report.put("before", a.before); report.put("after", after); report.put("checks", checks);
         report.put("event", a.eventObservation); report.put("complete_tick", Bukkit.getCurrentTick());
+        report.put("complete_nanos", System.nanoTime());
+        report.put("read_barrier", a.readBarrier == null ? null : a.readBarrier.receipt());
         report.put("expected_player", expectedPlayer); report.put("backpack", backpack); report.put("expected_backpack", expectedBackpack);
         report.put("backpack_uuid", bp.getUniqueId().toString()); report.put("backpack_owner", bp.getOwner().getUniqueId().toString());
         report.put("profile_backpack_num", PlayerProfile.find(p).orElseThrow().getBackpackCount());
@@ -478,7 +596,15 @@ public final class DollyConnectedProbe extends JavaPlugin implements Listener {
         Files.move(temporary, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
     private static void require(boolean condition, String message) { if (!condition) throw new IllegalStateException(message); }
+    private void releaseBarriers() {
+        for (Active a : active.values()) {
+            if (a.readBarrier != null) a.readBarrier.release.countDown();
+            if (a.arming != null) a.arming.cancel();
+            if (a.poll != null) a.poll.cancel();
+        }
+    }
     private void fail(Throwable failure) {
+        releaseBarriers();
         getLogger().log(java.util.logging.Level.SEVERE, "Dolly fixture failed", failure);
         try { Files.writeString(getDataFolder().toPath().resolve("failure.txt"), phase + ": " + failure + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND); } catch (Exception ignored) { getLogger().severe("Could not retain failure receipt"); }
     }

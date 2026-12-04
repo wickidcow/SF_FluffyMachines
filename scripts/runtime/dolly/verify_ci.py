@@ -66,6 +66,8 @@ def validate_contract(name, result, addon_sha, source_files, client_lock):
             and q["quiescent_persisted_byte_images_verified"] > 0, "Complete typed and persisted evidence required")
     if name == "reuse":
         require(q.get("asynchronous_placement_gate_pass") is True, "Actual cold asynchronous lifecycle required")
+        require(q.get("causal_read_barrier_cases") == [phase + "-" + case for phase in ("place", "reuse", "replace") for case in CASES[name]],
+                "All nine causal read barriers must be requalified")
         for key in ("observed_async_placement_cases", "observed_async_bound_reuse_cases",
                     "observed_async_replacement_cases", "empty_refusal_cases"):
             require(q.get(key) == CASES[name], "All three connected lifecycle cases required: " + key)

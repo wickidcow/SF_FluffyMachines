@@ -15,7 +15,7 @@ def nbt(value=9_007_199_254_741_111, tag=4):
 
 def valid(phase='seed', case='single'):
     checks = gate.case_checks(phase)
-    return {'phase': phase, 'case': case, 'checks': {key: True for key in checks}, 'passed': True, 'pid': 101,
+    row = {'phase': phase, 'case': case, 'checks': {key: True for key in checks}, 'passed': True, 'pid': 101,
             'player': gate.CASES[case], 'dolly_slot': 40 if case == 'offhand' else 3, 'registered_usable': True,
             'has_research': False, 'backpack_owner': 'fixture-owner', 'uuid': 'fixture-owner',
             'backpack_uuid': 'fixture-storage', 'profile_backpack_num': 1,
@@ -24,6 +24,16 @@ def valid(phase='seed', case='single'):
                       'event_native_is_original': True, 'event_native_is_current_hand': True,
                       'online': True, 'connected': True, 'hand': 'OFF_HAND' if case == 'offhand' else 'HAND',
                       'use_item': 'DENY', 'use_block': 'DENY', 'pending_at_monitor': True, 'operation_pending_at_monitor': True, 'native_hand_object_retained_after': True}}
+    if phase in gate.ASYNC_PHASES:
+        row.update(complete_tick=12, complete_nanos=500)
+        row['event'].update(tick_before=10, nanos_before=200, read_barrier_held_at_monitor=True, backpack_cold_at_monitor=True)
+        row['read_barrier'] = {'executor_class': 'com.xzavier0722.mc.plugin.slimefun4.storage.controller.TrackedReadExecutor',
+                               'workers': 2, 'entered': 2, 'exited': 2, 'threads': ['reader-1', 'reader-2'],
+                               'armed_tick': 9, 'monitor_tick': 10, 'release_tick': 11,
+                               'armed_nanos': 100, 'monitor_nanos': 300, 'released_nanos': 400,
+                               'queued_before': 0, 'queued_at_monitor': 1,
+                               'released_normally': True, 'timed_out': False, 'interrupted': False}
+    return row
 
 
 class Receipts(unittest.TestCase):
@@ -52,6 +62,44 @@ class Receipts(unittest.TestCase):
         row = valid(); row['event']['native_hand_object_retained_after'] = False
         gate.validate_row(row, 'seed', 'single')
     def test_prefetched_backpack(self): self.reject(lambda r: r.update(backpack_cached_before_place=True), 'place')
+    def test_cold_cache_alone_does_not_prove_async(self):
+        self.reject(lambda r: r.pop('read_barrier'), 'place')
+    def test_immediate_completion_cannot_qualify(self):
+        self.reject(lambda r: r['event'].update(pending_at_monitor=False), 'place')
+    def test_unrelated_delayed_observer_cannot_qualify(self):
+        self.reject(lambda r: r['event'].update(operation_pending_at_monitor=False), 'place')
+    def test_barrier_timeout_cannot_qualify(self):
+        self.reject(lambda r: r['read_barrier'].update(timed_out=True), 'place')
+    def test_barrier_interruption_cannot_qualify(self):
+        self.reject(lambda r: r['read_barrier'].update(interrupted=True), 'place')
+    def test_shutdown_cleanup_cannot_qualify(self):
+        self.reject(lambda r: r['read_barrier'].update(released_normally=False), 'place')
+    def test_not_all_workers_held(self):
+        self.reject(lambda r: r['read_barrier'].update(entered=1), 'place')
+    def test_leaked_worker_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(exited=1), 'place')
+    def test_duplicate_worker_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(threads=['reader-1', 'reader-1']), 'place')
+    def test_boolean_worker_count_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(workers=True), 'place')
+    def test_no_actual_read_queued(self):
+        self.reject(lambda r: r['read_barrier'].update(queued_at_monitor=0), 'place')
+    def test_preexisting_queued_work_cannot_prove_read(self):
+        self.reject(lambda r: r['read_barrier'].update(queued_before=1), 'place')
+    def test_release_before_monitor_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(released_nanos=299), 'place')
+    def test_release_on_event_tick_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(release_tick=10), 'place')
+    def test_completion_before_release_rejected(self):
+        self.reject(lambda r: r.update(complete_nanos=399), 'place')
+    def test_warmed_cache_at_monitor_rejected(self):
+        self.reject(lambda r: r['event'].update(backpack_cold_at_monitor=False), 'place')
+    def test_numeric_held_flag_rejected(self):
+        self.reject(lambda r: r['event'].update(read_barrier_held_at_monitor=1), 'place')
+    def test_other_executor_rejected(self):
+        self.reject(lambda r: r['read_barrier'].update(executor_class='synthetic.executor'), 'place')
+    def test_barrier_not_applied_to_ordinary_seed(self):
+        self.reject(lambda r: r.update(read_barrier=valid('place')['read_barrier']))
     def test_extra_storage_allocation(self): self.reject(lambda r: r.update(profile_backpack_num=2))
     def test_owner_change(self): self.reject(lambda r: r.update(backpack_owner='other'))
     def test_full_layout_required(self):

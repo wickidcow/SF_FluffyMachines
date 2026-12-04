@@ -15,6 +15,25 @@ cold asynchronous completions and the original storage UUID, owner and one
 allocation are required. Every player, ender, sentinel and backing slot is
 compared, along with both physical chest halves and the bounded world.
 
+Cold cache state alone does not prove an asynchronous callback: the real
+database future can finish before the handler attaches its continuation.
+The three cold placement/reuse stages therefore arm a causal barrier in the
+disposable server's existing fixed read pool. Each reader runs a bounded
+latch task; the server thread polls readiness without waiting. Only once
+every reader is held does the real client receive permission to click. The
+MONITOR receipt must show the unchanged cold cache, an actual pending Dolly
+operation and a newly queued read. Release occurs on a later server tick,
+then the ordinary handler must finish and preserve all original item,
+inventory, world and restart checks. The executor, cache and future are not
+replaced, and no production scheduling or storage code changes.
+
+The fixture expires unsuccessful arming/interactions after 20 seconds, each
+worker has an independent 30-second escape, and failure or shutdown releases
+every latch. Raw evidence includes worker entry/exit counts, distinct reader
+threads, queue depths and tick/monotonic ordering. Timeout, cleanup release,
+partial occupancy or observer-only delay cannot qualify. All nine causal
+barriers are required by both the native reader and final CI wrapper.
+
 The `names` lane checks both possible clicked halves of an unequally named
 double chest and a rich custom name that the legacy string cannot represent.
 It requires actual production refusal messages and identical source/player

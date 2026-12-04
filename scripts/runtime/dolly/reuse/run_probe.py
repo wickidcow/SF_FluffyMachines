@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 CASES = {"single": "DollySingle", "double": "DollyDouble", "offhand": "DollyOffhand"}
 PHASES = ("seed", "place", "empty", "reuse", "replace", "verify")
 CARRYING_PHASES = {"seed", "reuse"}
+ASYNC_PHASES = ("place", "reuse", "replace")
 BASE_CHECKS = {"connected_real_player", "owner_thread", "full_player_inventory", "ender_unchanged", "sentinel_unchanged", "full_backpack", "world_exact", "no_item_drops", "selected_slot_retained", "owner_binding", "profile_storage_count"}
 EVENT_CHECKS = {"actual_event_path"}
 PLACE_CHECKS = {"placed_full_contents", "placed_halves"}
@@ -81,6 +82,37 @@ def compare_halves(expected, actual, label, comparisons, count):
 def case_checks(phase):
     return BASE_CHECKS | (EVENT_CHECKS if phase != "verify" else set()) | (PLACE_CHECKS if phase not in CARRYING_PHASES else set()) | ({"same_storage_identity"} if phase != "seed" else set()) | ({"empty_refusal_completed_without_mutation"} if phase == "empty" else set())
 
+def validate_read_barrier(row, phase):
+    barrier = row.get("read_barrier")
+    if phase not in ASYNC_PHASES:
+        require(barrier is None, "Unexpected forced-read barrier outside the async cases")
+        return
+    require(type(barrier) is dict, "Bounded causal read barrier receipt required")
+    require(barrier.get("executor_class") == "com.xzavier0722.mc.plugin.slimefun4.storage.controller.TrackedReadExecutor",
+            "Actual pinned core read executor required")
+    workers = barrier.get("workers")
+    require(type(workers) is int and 0 < workers <= 16, "Bounded native worker count required")
+    require(all(type(barrier.get(k)) is int and barrier[k] == workers for k in ("entered", "exited")),
+            "Every actual reader must enter and leave the barrier")
+    threads = barrier.get("threads")
+    require(type(threads) is list and len(threads) == workers and all(type(t) is str and t for t in threads)
+            and len(set(threads)) == workers, "Every distinct read worker must be observed")
+    require(barrier.get("released_normally") is True and barrier.get("timed_out") is False
+            and barrier.get("interrupted") is False, "Timeout/cleanup cannot qualify as normal release")
+    event = row.get("event", {})
+    for key in ("read_barrier_held_at_monitor", "backpack_cold_at_monitor", "pending_at_monitor", "operation_pending_at_monitor"):
+        require(event.get(key) is True, "Actual held cold asynchronous operation required: " + key)
+    for key in ("armed_tick", "monitor_tick", "release_tick", "armed_nanos", "monitor_nanos", "released_nanos", "queued_before", "queued_at_monitor"):
+        require(type(barrier.get(key)) is int and barrier[key] >= 0, "Exact barrier observations required: " + key)
+    for container, key in ((event, "tick_before"), (event, "nanos_before"), (row, "complete_tick"), (row, "complete_nanos")):
+        require(type(container.get(key)) is int and container[key] >= 0, "Exact operation ordering required: " + key)
+    require(barrier["armed_tick"] <= event["tick_before"] == barrier["monitor_tick"] < barrier["release_tick"] <= row["complete_tick"],
+            "Release must occur after the genuine pending event tick")
+    require(barrier["armed_nanos"] < event["nanos_before"] <= barrier["monitor_nanos"] < barrier["released_nanos"] < row["complete_nanos"],
+            "Actual monotonic barrier and completion ordering required")
+    require(barrier["queued_before"] == 0 and barrier["queued_at_monitor"] > 0,
+            "Native read must be queued by the interaction while every reader is held")
+
 def validate_row(row, phase, case):
     require(type(row) is dict and row.get("phase") == phase and row.get("case") == case, "Wrong or missing native case")
     expected = case_checks(phase)
@@ -103,6 +135,7 @@ def validate_row(row, phase, case):
         require(type(event.get("native_hand_object_retained_after")) is bool, "Post-operation native reference observation missing")
     if phase != "seed":
         require(row.get("backpack_cached_before_" + phase) is False, "Cold backpack was prefetched or not observed")
+    validate_read_barrier(row, phase)
 
 def client_item_seen(rows, name, slot, item_id, after_click):
     clicks = [r["ordinal"] for r in rows if r.get("kind") == "click" and r.get("name") == name]
@@ -244,6 +277,7 @@ def qualify(work, cases, manifest, *, write_derived=True):
             "typed_items_compared": len(comparisons), "observed_async_placement_cases": async_cases,
             "observed_async_bound_reuse_cases": async_reuse_cases, "observed_async_replacement_cases": async_replacement_cases,
             "empty_refusal_cases": list(cases), "quiescent_persisted_byte_images_verified": retained,
+            "causal_read_barrier_cases": [phase + "-" + case for phase in ASYNC_PHASES for case in cases],
             "asynchronous_placement_gate_pass": set(async_cases) == set(async_reuse_cases) == set(async_replacement_cases) == set(cases),
             "crash_or_failure_atomicity_claim": False, "supplemental_fixture_persistence_calls": False}
 

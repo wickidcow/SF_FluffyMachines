@@ -17,6 +17,7 @@ def valid(name="reuse"):
                      "supplemental_fixture_persistence_calls": False}
     if name == "reuse":
         qualification.update(asynchronous_placement_gate_pass=True)
+        qualification["causal_read_barrier_cases"] = [phase + "-" + case for phase in ("place", "reuse", "replace") for case in gate.CASES[name]]
         for key in ("observed_async_placement_cases", "observed_async_bound_reuse_cases",
                     "observed_async_replacement_cases", "empty_refusal_cases"):
             qualification[key] = list(gate.CASES[name])
@@ -90,6 +91,12 @@ class ConnectedAdmissionTest(unittest.TestCase):
 
     def test_missing_async_reuse(self):
         self.reject(lambda r: r["qualification"]["observed_async_bound_reuse_cases"].pop())
+
+    def test_missing_causal_barrier(self):
+        self.reject(lambda r: r["qualification"].pop("causal_read_barrier_cases"))
+
+    def test_incomplete_causal_barriers(self):
+        self.reject(lambda r: r["qualification"]["causal_read_barrier_cases"].pop())
 
     def test_no_refusal_message(self):
         self.reject(lambda r: r["qualification"].update(genuine_name_refusal_messages=5), "names")
