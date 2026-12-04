@@ -342,12 +342,15 @@ public class Dolly extends SimpleSlimefunItem<ItemUseHandler> {
         }
 
         final String restoredLock;
+        final String restoredName;
         try {
-            // The existing carried format stores one primary string lock and
-            // applies that same value to both destination halves.
-            restoredLock = ((org.bukkit.block.Chest) block.getState()).getLock();
+            // The existing carried format stores one primary string lock/name
+            // and applies those same values to both destination halves.
+            org.bukkit.block.Chest primary = (org.bukkit.block.Chest) block.getState();
+            restoredLock = primary.getLock();
+            restoredName = primary.customName() == null ? null : Utils.legacyString(primary.customName());
         } catch (RuntimeException unreadable) {
-            Utils.send(player, "&cThis Dolly cannot verify the chest lock. The chest was left untouched.");
+            Utils.send(player, "&cThis Dolly cannot verify the chest lock or name. The chest was left untouched.");
             return false;
         }
 
@@ -369,6 +372,10 @@ public class Dolly extends SimpleSlimefunItem<ItemUseHandler> {
                 Utils.send(player, "&cThis Dolly cannot preserve that chest lock. The chest was left untouched.");
                 return false;
             }
+            if (!canPreserveName(state, restoredName)) {
+                Utils.send(player, "&cThis Dolly cannot preserve that chest name. The chest was left untouched.");
+                return false;
+            }
         }
         return true;
     }
@@ -384,6 +391,26 @@ public class Dolly extends SimpleSlimefunItem<ItemUseHandler> {
             org.bukkit.block.Chest original = (org.bukkit.block.Chest) state.copy();
             org.bukkit.block.Chest restored = (org.bukkit.block.Chest) state.copy();
             restored.setLock(restoredLock == null || restoredLock.isEmpty() ? null : restoredLock);
+            ItemStack before = detachedChestItem(original);
+            ItemStack after = detachedChestItem(restored);
+            return before.equals(after) && Arrays.equals(before.serializeAsBytes(), after.serializeAsBytes());
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+    }
+
+    /**
+     * The carried name is a single legacy string, with empty strings omitted.
+     * Simulate that exact restore on detached snapshots before any storage or
+     * source write. This refuses distinct double-chest names and components
+     * that cannot round-trip through the existing format without changing it.
+     */
+    private static boolean canPreserveName(org.bukkit.block.Chest state, @Nullable String restoredName) {
+        try {
+            org.bukkit.block.Chest original = (org.bukkit.block.Chest) state.copy();
+            org.bukkit.block.Chest restored = (org.bukkit.block.Chest) state.copy();
+            restored.customName(restoredName == null || restoredName.isEmpty()
+                ? null : Utils.legacyComponent(restoredName));
             ItemStack before = detachedChestItem(original);
             ItemStack after = detachedChestItem(restored);
             return before.equals(after) && Arrays.equals(before.serializeAsBytes(), after.serializeAsBytes());

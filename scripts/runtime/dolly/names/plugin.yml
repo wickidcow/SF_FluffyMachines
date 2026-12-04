@@ -1,0 +1,9 @@
+name: DollyConnectedProbe
+main: audit.DollyConnectedProbe
+version: 1.0.0
+api-version: '1.21'
+depend: [Slimefun, FluffyMachines]
+description: Isolated connected-player Dolly transfer and orderly restart observer
+commands:
+  dollyprobe:
+    description: Console-only disposable Dolly fixture controls

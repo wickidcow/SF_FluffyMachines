@@ -80,6 +80,12 @@ jobs:
           python3 -O -m unittest scripts.test_paxel_native_nbt -v
           python3 -m unittest discover -s scripts/runtime/altar -p 'test_receipts.py' -v
           python3 -O -m unittest discover -s scripts/runtime/altar -p 'test_receipts.py' -v
+          python3 -m unittest discover -s scripts/runtime/dolly/reuse -p 'test_receipts.py' -v
+          python3 -O -m unittest discover -s scripts/runtime/dolly/reuse -p 'test_receipts.py' -v
+          python3 -m unittest discover -s scripts/runtime/dolly/names -p 'test_receipts.py' -v
+          python3 -O -m unittest discover -s scripts/runtime/dolly/names -p 'test_receipts.py' -v
+          python3 -m unittest discover -s scripts/runtime/dolly -p 'test_ci.py' -v
+          python3 -O -m unittest discover -s scripts/runtime/dolly -p 'test_ci.py' -v
       - name: Verify Doctor migration safety contract
         run: python3 scripts/verify_doctor_migration.py .
       - name: Diagnose test-runtime Adventure and MockBukkit dependency mediation
@@ -358,6 +364,30 @@ jobs:
           PY
       - name: Verify SoulJars altar output admission and native restart
         run: python3 scripts/runtime/altar/verify_ci.py
+      - name: Set up Node for pinned connected clients
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Install integrity-pinned loopback client dependencies
+        working-directory: scripts/runtime/dolly/client
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify connected Dolly reuse and unchanged name refusals
+        run: python3 scripts/runtime/dolly/verify_ci.py
+      - name: Upload complete connected Dolly evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-connected-dolly-reports
+          path: |
+            .native-dolly/source.json
+            .native-dolly/reuse/evidence/
+            .native-dolly/reuse/plugins/DollyConnectedProbe/
+            .native-dolly/reuse/plugins/DollyConnectedProbe.jar
+            .native-dolly/names/evidence/
+            .native-dolly/names/plugins/DollyConnectedProbe/
+            .native-dolly/names/plugins/DollyConnectedProbe.jar
+          include-hidden-files: true
+          if-no-files-found: warn
       - name: Upload native backpack regression evidence
         if: always()
         uses: actions/upload-artifact@v7
