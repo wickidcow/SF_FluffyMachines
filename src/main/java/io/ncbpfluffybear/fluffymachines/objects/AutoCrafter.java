@@ -353,12 +353,27 @@ public class AutoCrafter extends SlimefunItem implements EnergyNetComponent {
             return;
         }
 
+        int[] slots = getInputSlots().clone();
+        int[] requiredAmounts = new int[slots.length];
+        // Capture the admitted recipe's complete debit before output-fit or
+        // consumption callbacks can change a later slot's required quantity.
+        for (int i = 0; i < slots.length; i++) {
+            ItemStack required = cachedRecipe.recipeInput[i];
+            if (required != null && required.getType() != Material.AIR) {
+                int amount = required.getAmount();
+                if (amount <= 0) {
+                    return;
+                }
+                requiredAmounts[i] = amount;
+            }
+        }
+
         ItemStack output = cachedRecipe.output.clone();
         if (!menu.fits(output, getOutputSlots())) {
             return;
         }
 
-        craft(output, menu);
+        craft(output, menu, slots, requiredAmounts);
         blockData.setData(SINGLE_CRAFT_READY, String.valueOf(false));
         removeCharge(location, getEnergyConsumption());
     }
@@ -493,12 +508,12 @@ public class AutoCrafter extends SlimefunItem implements EnergyNetComponent {
         return hasSingleStackableIngredient ? RecipeMatch.SINGLE : RecipeMatch.BUFFERED;
     }
 
-    private void craft(ItemStack output, BlockMenu inv) {
-        for (int j = 0; j < 9; j++) {
-            ItemStack item = inv.getItemInSlot(getInputSlots()[j]);
+    private void craft(ItemStack output, BlockMenu inv, int[] slots, int[] requiredAmounts) {
+        for (int j = 0; j < slots.length; j++) {
+            ItemStack item = inv.getItemInSlot(slots[j]);
 
-            if (item != null && item.getType() != Material.AIR) {
-                inv.consumeItem(getInputSlots()[j]);
+            if (item != null && item.getType() != Material.AIR && requiredAmounts[j] > 0) {
+                inv.consumeItem(slots[j], requiredAmounts[j]);
             }
         }
 
