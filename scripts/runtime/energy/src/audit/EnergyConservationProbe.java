@@ -3,6 +3,7 @@ package audit;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
+import com.xzavier0722.mc.plugin.slimefun4.storage.controller.ASlimefunDataContainer;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.BlockDataController;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData;
 import com.xzavier0722.mc.plugin.slimefun4.storage.util.StorageCacheUtils;
@@ -270,7 +271,11 @@ public final class EnergyConservationProbe extends JavaPlugin {
         // container. This exceeds tier 101's cost so insufficient funds cannot
         // accidentally make that refusal pass. It is not a network allocation.
         m.data.setData("energy-charge", "2000");
-        require(m.energy.getChargeLong(m.location) == 2000, "Historical fixture energy differs");
+        boolean localAdmission = hasLocationAwareAdmission();
+        long expectedReadableCharge = localAdmission ? 0 : 2000;
+        long readableBefore = m.energy.getChargeLong(m.location);
+        require("2000".equals(m.data.getData("energy-charge")) && readableBefore == expectedReadableCharge,
+                "Historical fixture storage or explicit core read-admission contract differs");
         SlimefunItem jetpack = SlimefunItem.getById("DURALUMIN_JETPACK");
         require(jetpack instanceof Rechargeable, "Actual registered rechargeable item unavailable");
         Rechargeable rechargeable = (Rechargeable) jetpack;
@@ -294,7 +299,8 @@ public final class EnergyConservationProbe extends JavaPlugin {
         int consumptionBefore = bench.getEnergyConsumption();
         tick(m);
         Check check = new Check();
-        check.that(m.energy.getChargeLong(m.location) == 2000 && "2000".equals(m.data.getData("energy-charge")),
+        check.that(m.energy.getChargeLong(m.location) == expectedReadableCharge
+                && "2000".equals(m.data.getData("energy-charge")),
                 "Invalid-tier refusal preserves exact historical stored energy without clamping");
         check.that(java.util.Objects.equals(rawTier, m.data.getData("tier")),
                 "Absent or invalid tier is preserved without inventing or rewriting it");
@@ -307,11 +313,24 @@ public final class EnergyConservationProbe extends JavaPlugin {
         observation.put("raw_tier", rawTier);
         observation.put("historical_stored_energy", 2000);
         observation.put("energy_after", m.energy.getChargeLong(m.location));
+        observation.put("location_aware_admission", localAdmission);
+        observation.put("readable_energy_before", readableBefore);
+        observation.put("raw_energy_before", "2000");
+        observation.put("raw_energy_after", m.data.getData("energy-charge"));
         observation.put("item_charge_after", rechargeable.getItemCharge(m.menu.getItemInSlot(slots[0])));
         observation.put("menu_before", beforeMenu);
         observation.put("menu_after", encode(m.menu.getContents()));
         record(name, check, observation);
         retain(name, m, beforeBlocks);
+    }
+
+    private static boolean hasLocationAwareAdmission() {
+        try {
+            return EnergyNetComponent.class.getMethod("isChargeable", Location.class, ASlimefunDataContainer.class)
+                    .getReturnType() == boolean.class;
+        } catch (NoSuchMethodException olderCore) {
+            return false;
+        }
     }
 
     private void highTierBench(int tier, int initialEnergy) {
@@ -551,6 +570,7 @@ public final class EnergyConservationProbe extends JavaPlugin {
         f.put("x", m.location.getBlockX()); f.put("y", m.location.getBlockY()); f.put("z", m.location.getBlockZ());
         f.put("machine_id", m.item.getId());
         f.put("energy", m.energy.getChargeLong(m.location));
+        f.put("raw_energy", m.data.getData("energy-charge"));
         f.put("tier", m.data.getData("tier"));
         if (m.item.getId().equals("AUTO_TABLE_SAW") || m.item.getId().equals("AUTO_CRAFTING_TABLE")) {
             f.put("enabled", m.data.getData("enabled"));
@@ -591,6 +611,8 @@ public final class EnergyConservationProbe extends JavaPlugin {
                         check.that(s.fixture.get("machine_id").equals(s.data.getSfId()), "Registered machine ID persists");
                         check.that(((EnergyNetComponent) item).getChargeLong(s.location)
                                 == ((Number) s.fixture.get("energy")).longValue(), "Exact machine energy persists");
+                        check.that(java.util.Objects.equals(s.fixture.get("raw_energy"), s.data.getData("energy-charge")),
+                                "Exact raw stored energy persists independently of read admission");
                         check.that(java.util.Objects.equals(s.fixture.get("tier"), s.data.getData("tier")),
                                 "Per-block upgrade tier persists");
                         if (s.fixture.containsKey("enabled")) {
@@ -602,8 +624,11 @@ public final class EnergyConservationProbe extends JavaPlugin {
                         check.that(Arrays.equals(decode(seedMenu), menu.getContents()),
                                 "Full native menu item metadata, amounts and slot order persist");
                         restartEncodings.add(Map.of("name", name, "seed", seedMenu, "restart", actualMenu));
-                        record("restart-" + name, check, Map.of("energy", ((EnergyNetComponent) item).getChargeLong(s.location),
+                        Map<String, Object> observation = new LinkedHashMap<>(Map.of(
+                                "energy", ((EnergyNetComponent) item).getChargeLong(s.location),
                                 "seed_pid", s.fixture.get("seed_pid"), "verify_pid", ProcessHandle.current().pid()));
+                        observation.put("raw_energy", s.data.getData("energy-charge"));
+                        record("restart-" + name, check, observation);
                         return (Void) null;
                     })));
         }

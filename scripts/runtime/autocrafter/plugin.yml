@@ -1,0 +1,12 @@
+name: FluffyAutoCrafterProbe
+version: 1.0
+main: audit.AutoCrafterQuantityProbe
+api-version: '1.21.11'
+depend: [Slimefun, FluffyMachines]
+commands:
+  fluffyautocrafterprobe:
+    description: Disposable actual AutoCrafter quantity-contract witness
+    permission: fluffyautocrafterprobe.run
+permissions:
+  fluffyautocrafterprobe.run:
+    default: op

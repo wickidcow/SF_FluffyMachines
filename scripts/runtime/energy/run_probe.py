@@ -76,6 +76,27 @@ def unpaid_recipe_witnesses(cases: dict) -> bool:
     return True
 
 
+def invalid_tier_witnesses(cases: dict, restarted: dict) -> bool:
+    """Stored energy must survive even when a newer core refuses charge reads."""
+    api_modes = set()
+    for name in REFUSAL_CONTROLS:
+        observed = cases.get(name, {}).get("observation", {})
+        after_restart = restarted.get("restart-" + name, {}).get("observation", {})
+        local = observed.get("location_aware_admission")
+        if type(local) is not bool:
+            return False
+        api_modes.add(local)
+        expected_readable = 0 if local else 2000
+        if (observed.get("raw_energy_before") != "2000" or observed.get("raw_energy_after") != "2000"
+                or after_restart.get("raw_energy") != "2000"):
+            return False
+        for value in (observed.get("readable_energy_before"), observed.get("energy_after"),
+                      after_restart.get("energy")):
+            if type(value) is not int or value != expected_readable:
+                return False
+    return len(api_modes) == 1
+
+
 def validate_reports(transfer: dict, restart: dict, expected: str, plugin_failures: list) -> dict:
     """Accept complete native behavior receipts; a baseline needs exact failure witnesses."""
     expected_seed = expected_cases(expected)
@@ -110,6 +131,8 @@ def validate_reports(transfer: dict, restart: dict, expected: str, plugin_failur
                        and unpaid_recipe_witnesses(cases))
     else:
         behavior_ok = not failures and transfer.get("passed") is True
+    if expected != "baseline":
+        behavior_ok = behavior_ok and invalid_tier_witnesses(cases, reread)
     return {"accepted": bool(complete and consistent and runtime_ok and behavior_ok),
             "complete_case_sets": complete, "assertions_consistent": consistent,
             "failed_cases": sorted(failures)}

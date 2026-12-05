@@ -1,5 +1,6 @@
 package io.ncbpfluffybear.fluffymachines.machines;
 
+import com.xzavier0722.mc.plugin.slimefun4.storage.controller.ASlimefunDataContainer;
 import com.xzavier0722.mc.plugin.slimefun4.storage.util.StorageCacheUtils;
 import io.github.thebusybiscuit.slimefun4.core.attributes.Rechargeable;
 import io.github.thebusybiscuit.slimefun4.core.handlers.BlockPlaceHandler;
@@ -9,6 +10,7 @@ import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import me.mrCookieSlime.Slimefun.Objects.SlimefunItem.abstractItems.AContainer;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItemStack;
 import me.mrCookieSlime.Slimefun.api.inventory.BlockMenu;
+import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.inventory.ItemStack;
@@ -20,7 +22,9 @@ public class AdvancedChargingBench extends AContainer {
     public static final int CAPACITY = 128;
     public static final int ENERGY_CONSUMPTION = 10;
     public static final int CHARGE = 5;
-    private int tier = 0;
+    // Older cores have no location-aware capacity API. Keep their high-tier
+    // refill bridge, but never consult it from the physical-location hooks.
+    private int legacyTier = 0;
 
     public AdvancedChargingBench(ItemGroup category, SlimefunItemStack item, RecipeType recipeType, ItemStack[] recipe) {
         super(category, item, recipeType, recipe);
@@ -39,26 +43,24 @@ public class AdvancedChargingBench extends AContainer {
 
     @Override
     protected void tick(Block b) {
-        final int blockTier;
-        try {
-            blockTier = Integer.parseInt(StorageCacheUtils.getData(b.getLocation(), "tier"));
-        } catch (NumberFormatException unreadableTier) {
-            // Do not invent a tier or rewrite historical machine data.
+        final Location location = b.getLocation();
+        final int blockTier = readTier(StorageCacheUtils.getBlock(location));
+        if (blockTier < 0) {
             return;
         }
-        if (blockTier < 0 || blockTier > 100) {
-            return;
-        }
-        // Publish a valid block's compatibility capacity before admission so an
-        // undercharged high-tier bench can refill beyond the default capacity.
-        // Admission and payment still use only this block's captured tier.
-        tier = blockTier;
+        // Publish before admission only for the old no-argument API. Such cores
+        // still cannot allocate independent capacities to mixed-tier benches.
+        // Modern capacity, admission and payment use this block's own tier.
+        legacyTier = blockTier;
         final long energyCost = (long) ENERGY_CONSUMPTION * (blockTier + 1);
-        if (getChargeLong(b.getLocation()) < energyCost) {
+        if (getChargeLong(location) < energyCost) {
             return;
         }
 
-        BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
+        BlockMenu inv = StorageCacheUtils.getMenu(location);
+        if (inv == null) {
+            return;
+        }
 
         for (int slot : getInputSlots()) {
             ItemStack item = inv.getItemInSlot(slot);
@@ -66,6 +68,19 @@ public class AdvancedChargingBench extends AContainer {
             if (charge(b, inv, slot, item, blockTier, energyCost)) {
                 return;
             }
+        }
+    }
+
+    private static int readTier(ASlimefunDataContainer data) {
+        if (data == null || !data.isDataLoaded() || data.isPendingRemove()) {
+            return -1;
+        }
+        try {
+            int blockTier = Integer.parseInt(data.getData("tier"));
+            return blockTier >= 0 && blockTier <= 100 ? blockTier : -1;
+        } catch (NumberFormatException unreadableTier) {
+            // Refuse unavailable or invalid tiers without rewriting saved data.
+            return -1;
         }
     }
 
@@ -98,12 +113,33 @@ public class AdvancedChargingBench extends AContainer {
 
     @Override
     public int getCapacity() {
-        return CAPACITY + CAPACITY * tier;
+        return CAPACITY + CAPACITY * legacyTier;
+    }
+
+    /**
+     * Capacity of this physical bench, independent of the last bench to tick.
+     * The core supplies this location's loaded container; no secondary lookup
+     * or shared compatibility tier participates in the result.
+     *
+     * <p>No Override annotation: the same addon source also compiles against
+     * older cores, which continue to use the no-argument compatibility bridge.
+     */
+    public long getCapacityLong(@Nonnull Location location, @Nonnull ASlimefunDataContainer data) {
+        int blockTier = readTier(data);
+        return blockTier < 0 ? 0L : (long) CAPACITY * (blockTier + 1);
+    }
+
+    /**
+     * Invalid, unloaded or removed benches cannot expose or accept stored charge
+     * through the location-aware core API. Historical data remains untouched.
+     */
+    public boolean isChargeable(@Nonnull Location location, @Nonnull ASlimefunDataContainer data) {
+        return getCapacityLong(location, data) > 0;
     }
 
     @Override
     public int getEnergyConsumption() {
-        return ENERGY_CONSUMPTION + ENERGY_CONSUMPTION * tier;
+        return ENERGY_CONSUMPTION + ENERGY_CONSUMPTION * legacyTier;
     }
 
     @Override
