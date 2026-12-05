@@ -9,7 +9,7 @@ from unittest.mock import patch
 import zipfile
 import run_probe as p
 
-def environment():
+def environment(version='26.2.26'):
     providers = []
     for name, (machine_id, machine_class, registry_class) in p.PROVIDERS.items():
         recipes = []
@@ -22,13 +22,14 @@ def environment():
             'registered_ticker_synchronized': False,
             'recipe_registry_class': 'io.github.thebusybiscuit.slimefun4.implementation.items.multiblocks.' + registry_class,
             'recipe_storage_before': 100, 'recipe_storage_after': 112, 'constructed_recipes': recipes})
-    return {'core_version': '4.1.83', 'fluffy_version': '26.2.26', 'providers': providers,
+    return {'core_version': '4.1.83', 'fluffy_version': version, 'providers': providers,
             'public_recipe_registration': 'MultiBlockMachine.addRecipe',
             'public_virtual_registration': 'SlimefunItem.register/VirtualItemHandler'}
 
 def reports(mode='baseline'):
-    seed={'pid':11,'phase':'run','passed':mode=='fixed','environment':environment(),'cases':[]}
-    restart={'pid':12,'phase':'read','passed':True,'environment':environment(),'cases':[]}
+    version='26.2.26' if mode=='baseline' else '26.2.27'
+    seed={'pid':11,'phase':'run','passed':mode=='fixed','environment':environment(version),'cases':[]}
+    restart={'pid':12,'phase':'read','passed':True,'environment':environment(version),'cases':[]}
     for name in sorted(p.SCENARIOS):
         failed=p.NEGATIVE_ASSERTIONS.get(name,set()) if mode=='baseline' else set()
         seed['cases'].append({'name':name,'passed':not failed,'assertions':[{'id':a,'passed':a not in failed} for a in sorted(p.SEED_ASSERTIONS)]})
@@ -37,7 +38,7 @@ def reports(mode='baseline'):
 
 class ReaderContract(unittest.TestCase):
     def accepted(self,seed,restart,mode='baseline',errors=()):
-        return p.validate_reports(seed,restart,mode,errors)['accepted']
+        return p.validate_reports(seed,restart,mode,errors,addon_version='26.2.27' if mode=='fixed' else None)['accepted']
     def changed(self,change):
         seed,restart=reports();change(seed,restart);self.assertFalse(self.accepted(seed,restart))
     def test_baseline_expected_negative(self):self.assertTrue(self.accepted(*reports()))
@@ -141,11 +142,11 @@ class IndependentRawContract(unittest.TestCase):
     def row(self, case):
         return next(row['observation'] for row in self.seed['cases'] if row['name']=='enhanced/'+case)
     def rejected(self):
-        with self.assertRaises(RuntimeError):p.verify_native_receipts(self.work,self.seed,'fixed')
+        with self.assertRaises(RuntimeError):p.verify_native_receipts(self.work,self.seed,'fixed',addon_version='26.2.27')
     def test_complete_native_contract(self):
-        result=p.verify_native_receipts(self.work,self.seed,'fixed')
+        result=p.verify_native_receipts(self.work,self.seed,'fixed',addon_version='26.2.27')
         self.assertTrue(result['native_operation_oracle_parity'])
-        self.assertEqual(result,p.verify_native_receipts(self.work,self.seed,'fixed',write_derived=False))
+        self.assertEqual(result,p.verify_native_receipts(self.work,self.seed,'fixed',write_derived=False,addon_version='26.2.27'))
     def test_independent_baseline(self):
         with tempfile.TemporaryDirectory() as work:
             seed,_=raw_evidence(Path(work),'baseline')
@@ -177,9 +178,9 @@ class IndependentRawContract(unittest.TestCase):
     def test_missing_step_is_rejected(self):
         self.row('two-repeated')['steps'].pop();self.rejected()
     def test_derived_observer_is_read_only_and_strict(self):
-        p.verify_native_receipts(self.work,self.seed,'fixed')
+        p.verify_native_receipts(self.work,self.seed,'fixed',addon_version='26.2.27')
         (self.work/'evidence/typed-native-operation-comparisons.json').write_text('[]\n')
-        with self.assertRaises(RuntimeError):p.verify_native_receipts(self.work,self.seed,'fixed',write_derived=False)
+        with self.assertRaises(RuntimeError):p.verify_native_receipts(self.work,self.seed,'fixed',write_derived=False,addon_version='26.2.27')
 
 class EndingLogGate(unittest.TestCase):
     def test_known_owner_task_and_storage_failures_block(self):
@@ -225,7 +226,7 @@ class EndingLogGate(unittest.TestCase):
             self.assertEqual(phase['exit_code'],0)
             self.assertIn('Error executing task on Server',(work/'evidence/late.log').read_text())
             self.assertEqual(phase['log_sha256'],p.digest(work/'evidence/late.log'))
-            self.assertFalse(p.validate_reports(*reports('fixed'),'fixed',phase['log_checks']['plugin_failures'])['accepted'])
+            self.assertFalse(p.validate_reports(*reports('fixed'),'fixed',phase['log_checks']['plugin_failures'],addon_version='26.2.27')['accepted'])
 
 
 class EmbeddedCoreSource(unittest.TestCase):

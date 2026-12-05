@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -120,6 +121,7 @@ CORE_SHA = "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73"
 BASELINE_ADDON_SHA = "b1d8f2b41471e502d332afb4661e86e2cca17560c564f2784c522c7d9abe34fc"
 BASELINE_SOURCE = "432d1b48f94e905d2e6da55e00b863e9ca74e1ef"
 BASELINE_TREE = "9825e93706a49526fa4d736b4492c8f844fac7b1"
+BASELINE_ADDON_VERSION = "26.2.26"
 
 
 def require(value, message):
@@ -146,8 +148,18 @@ def expected_restart_cases(mode):
     return {"restart-" + name for name in expected_cases(mode)}
 
 
-def valid_environment(env):
-    if not isinstance(env, dict) or env.get("core_version") != "4.1.83" or env.get("fluffy_version") != "26.2.26":
+def expected_addon_version(mode, version=None):
+    if mode == "baseline":
+        require(version in (None, BASELINE_ADDON_VERSION), "Historical baseline version cannot be overridden")
+        return BASELINE_ADDON_VERSION
+    require(mode == "fixed" and isinstance(version, str)
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None,
+            "Fixed mode requires an explicit numeric addon version")
+    return version
+
+
+def valid_environment(env, addon_version):
+    if not isinstance(env, dict) or env.get("core_version") != "4.1.83" or env.get("fluffy_version") != addon_version:
         return False
     providers = env.get("providers")
     if (env.get("public_recipe_registration") != "MultiBlockMachine.addRecipe"
@@ -177,8 +189,10 @@ def valid_environment(env):
     return True
 
 
-def validate_reports(seed, restart, mode, plugin_failures):
-    if mode not in {"baseline", "fixed"}:
+def validate_reports(seed, restart, mode, plugin_failures, *, addon_version=None):
+    try:
+        addon_version = expected_addon_version(mode, addon_version)
+    except RuntimeError:
         return {"accepted": False}
     srows = seed.get("cases", []) if isinstance(seed, dict) else []
     rrows = restart.get("cases", []) if isinstance(restart, dict) else []
@@ -201,7 +215,7 @@ def validate_reports(seed, restart, mode, plugin_failures):
                and type(seed.get("pid")) is int and type(restart.get("pid")) is int and seed["pid"] > 0 and restart["pid"] > 0 and seed["pid"] != restart["pid"]
                and seed.get("phase") == "run" and restart.get("phase") == "read"
                and seed.get("passed") is (mode == "fixed") and restart.get("passed") is True
-               and valid_environment(seed.get("environment")) and exact(seed.get("environment"), restart.get("environment")))
+               and valid_environment(seed.get("environment"), addon_version) and exact(seed.get("environment"), restart.get("environment")))
     return {"accepted": bool(complete and consistent and exact_failures and runtime and failures == (NEGATIVE_CONTROLS if mode == "baseline" else set()) and not refail),
             "complete_case_sets": complete, "assertions_consistent": consistent, "exact_failure_assertions": exact_failures,
             "runtime_valid": runtime, "failed_cases": sorted(failures), "failed_restart_cases": sorted(refail)}
@@ -272,11 +286,12 @@ def expected_callbacks(case, baseline=False):
             for position, amount in enumerate(required)]
 
 
-def verify_native_receipts(work, seed, mode, write_derived=True):
+def verify_native_receipts(work, seed, mode, write_derived=True, *, addon_version=None):
+    addon_version = expected_addon_version(mode, addon_version)
     root = work / "plugins/FluffyAutoCrafterProbe"
     fixtures = json.loads((root / "fixtures.json").read_text())
     restart = json.loads((root / "restart-encodings.json").read_text())
-    require(valid_environment(seed.get("environment")), "Raw evidence requires all three exact registered providers")
+    require(valid_environment(seed.get("environment"), addon_version), "Raw evidence requires the expected addon version and all three exact registered providers")
     for name, rows in (("fixtures", fixtures), ("restart", restart)):
         require(isinstance(rows, list) and len(rows) == len(SCENARIOS) and all(isinstance(r, dict) for r in rows)
                 and {r.get("name") for r in rows} == SCENARIOS, f"Incomplete or duplicate {name} rows")
@@ -409,6 +424,40 @@ def jar_input(path: Path) -> dict:
         if bad is not None:
             raise RuntimeError(f"Corrupt supplied JAR {path}: {bad}")
     return {"path": str(path), "size": path.stat().st_size, "sha256": digest(path)}
+
+
+def addon_version_contract(path: Path, mode: str, version=None, source_pom: Path | None = None) -> dict:
+    """Bind the independent version expectation to source and actual raw descriptor bytes."""
+    version = expected_addon_version(mode, version)
+    source = None
+    if mode == "fixed":
+        require(source_pom is not None and source_pom.is_file(), "Fixed mode requires its exact source pom.xml")
+        raw_pom = source_pom.read_bytes()
+        try:
+            project = ET.fromstring(raw_pom)
+        except ET.ParseError as failure:
+            raise RuntimeError("Invalid source pom.xml") from failure
+        ns = "{http://maven.apache.org/POM/4.0.0}"
+        require(project.tag == ns + "project", "Expected a Maven project POM")
+        for key, expected in (("groupId", "io.ncbpfluffybear"), ("artifactId", "FluffyMachines"), ("version", version)):
+            values = project.findall(ns + key)
+            require(len(values) == 1 and (values[0].text or "").strip() == expected,
+                    "Declared addon version/identity differs from exact source pom.xml: " + key)
+        source = {"size": len(raw_pom), "sha256": hashlib.sha256(raw_pom).hexdigest()}
+    else:
+        require(source_pom is None, "Historical baseline must not use the candidate source POM")
+    with zipfile.ZipFile(path) as archive:
+        require(archive.namelist().count("plugin.yml") == 1, "Exactly one raw addon descriptor required")
+        descriptor = archive.read("plugin.yml")
+    values = re.findall(r"(?m)^version:([^\r\n]*)$", descriptor.decode("utf-8"))
+    require(len(values) == 1, "Exactly one raw addon version required")
+    actual = values[0].strip()
+    if actual.startswith(("'", '"')):
+        require(len(actual) >= 2 and actual[-1] == actual[0], "Raw addon version quotes differ")
+        actual = actual[1:-1]
+    require(actual == version, "Raw addon descriptor differs from the expected source version")
+    return {"mode": mode, "expected_version": version, "source_pom": source,
+            "raw_descriptor_version": actual, "raw_descriptor_sha256": hashlib.sha256(descriptor).hexdigest()}
 
 
 def core_identity(path: Path, expected_source: str) -> dict:
@@ -584,6 +633,12 @@ def finalize_evidence(manifest, work, supplied, accepted):
         for name in ("fixtures.json", "restart-encodings.json", "run-result.json", "read-result.json")
     ] + [work / "evidence" / name for name in
          ("typed-native-restart-comparisons.json", "typed-native-operation-comparisons.json")]
+    if manifest["expected_mode"] == "fixed":
+        source_pom = work / "evidence/addon-source-pom.xml"
+        require(exact({"size": source_pom.stat().st_size, "sha256": digest(source_pom)},
+                      manifest["addon_version_contract"]["source_pom"]),
+                "Retained source POM changed before evidence finalization")
+        proof_files.append(source_pom)
     manifest["proof_files"] = {
         str(path.relative_to(work)): {"size": path.stat().st_size, "sha256": digest(path)}
         for path in proof_files
@@ -597,6 +652,8 @@ def main() -> int:
     parser.add_argument("--core", required=True, type=Path)
     parser.add_argument("--addon", required=True, type=Path)
     parser.add_argument("--expected-addon-sha256", required=True)
+    parser.add_argument("--expected-addon-version", help="Required fixed-mode version from the reviewed source/workflow")
+    parser.add_argument("--addon-source-pom", type=Path, help="Required fixed-mode source pom.xml; never used for the historical baseline")
     parser.add_argument("--expected-core-sha256", default=CORE_SHA)
     parser.add_argument("--core-source-commit", default="07999236e2a66a55fb4fb510c869afc3f19194b4")
     parser.add_argument("--addon-source-commit", required=True)
@@ -623,6 +680,8 @@ def main() -> int:
         require(args.expected_addon_sha256 == BASELINE_ADDON_SHA and args.addon_source_commit == BASELINE_SOURCE
                 and args.addon_source_tree == BASELINE_TREE and args.expected_core_sha256 == CORE_SHA,
                 "New baseline must use unchanged master432d and immutable corev83")
+    version_contract = addon_version_contract(Path(supplied["addon"]["path"]), args.expect,
+                                             args.expected_addon_version, args.addon_source_pom)
     java = args.java.resolve()
     javac = args.javac.resolve() if args.javac else java.with_name("javac")
     if not java.is_file() or not javac.is_file():
@@ -634,6 +693,10 @@ def main() -> int:
         raise RuntimeError("Insufficient disk for fresh input/cache copies and the one-GiB reserve")
     work.mkdir(parents=True)
     (work / "evidence").mkdir()
+    if args.expect == "fixed":
+        shutil.copyfile(args.addon_source_pom, work / "evidence/addon-source-pom.xml")
+        require(digest(work / "evidence/addon-source-pom.xml") == version_contract["source_pom"]["sha256"],
+                "Source POM changed before the native snapshot")
     (work / "plugins").mkdir()
     metrics_config = work / "plugins" / "bStats" / "config.yml"
     metrics_config.parent.mkdir()
@@ -644,6 +707,7 @@ def main() -> int:
                 "java_version": subprocess.check_output([str(java), "-version"], stderr=subprocess.STDOUT, text=True),
                 "scope": "Constructed public recipes using three actual registered AutoCrafter tickers/native menus; exact quantities, SINGLE state, cooperative callback amounts/order, energy, native items/world and ordinary shutdown persistence. No private craft, reentrant/exception/concurrent atomicity, player/Folia, natural async scheduling or supplemental persistence claim",
                 "addon_source_commit": args.addon_source_commit, "addon_source_tree": args.addon_source_tree,
+                "addon_version_contract": version_contract,
                 "runtime_core_source_commit": args.core_source_commit,
                 "runtime_core_identity": actual_core_identity,
                 "independent_contract": frozen_contract(),
@@ -759,14 +823,18 @@ def main() -> int:
     plugin_failures = [issue for phase in manifest["phases"] for issue in phase["log_checks"]["plugin_failures"]]
     require(len({p["pid"] for p in manifest["phases"]})==3 and all(type(p["pid"]) is int and p["pid"]>0 and p["exit_code"]==0 for p in manifest["phases"]), "Distinct normal-exit native processes required")
     require(transfer["pid"]==manifest["phases"][-2]["pid"] and restart["pid"]==manifest["phases"][-1]["pid"], "Helper results must bind actual native process IDs")
-    validation = validate_reports(transfer, restart, args.expect, plugin_failures)
+    validation = validate_reports(transfer, restart, args.expect, plugin_failures,
+                                  addon_version=version_contract["expected_version"])
     accepted = validation["accepted"]
     failures = set(validation["failed_cases"])
     case_set_ok = validation["complete_case_sets"]
     log_ok = not plugin_failures
     if args.expect == "baseline":
         manifest["baseline_reproduced"] = sorted(NEGATIVE_CONTROLS & failures)
-    manifest.update(verify_native_receipts(work, transfer, args.expect))
+    manifest.update(verify_native_receipts(work, transfer, args.expect, addon_version=version_contract["expected_version"]))
+    require(addon_version_contract(Path(supplied["addon"]["path"]), args.expect,
+                                   args.expected_addon_version, args.addon_source_pom) == version_contract,
+            "Source POM or raw addon version identity changed during qualification")
     require(all((saved / name).stat().st_size == row["size"] and digest(saved / name) == row["sha256"]
                 for name, row in manifest["cycle_1_saved_files"].items()), "Retained seed persistence bytes changed")
     require(all(digest(source_root / name) == value and digest(frozen / name) == value

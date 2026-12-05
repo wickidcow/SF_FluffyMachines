@@ -71,20 +71,35 @@ recovery.
 `run_probe.py` requires exact Paper 1.21.11 build 132 bytes, an explicit addon SHA
 and source commit/tree, a pinned core SHA/source, a new work directory and a JDK.
 Core commit/version labels must match both embedded `git.properties` source
-fields and the actual descriptor. Baseline mode additionally pins unchanged
+fields and the actual descriptor. The runtime core descriptor remains pinned to
+`4.1.83`; a future core version requires an explicit reviewed contract change and
+fresh proof. Baseline mode additionally pins addon version `26.2.26`, unchanged
 master `432d1b48f94e905d2e6da55e00b863e9ca74e1ef`, raw addon SHA
 `b1d8f2b41471e502d332afb4661e86e2cca17560c564f2784c522c7d9abe34fc`, and immutable
-published v83. Candidate mode uses identical requirements and accepts complete
-success only. Exact additional core pairings use `--expected-core-sha256` and
+published v83. Baseline mode cannot override that version or borrow a candidate
+POM. Candidate mode uses the same literal quantity, state and callback oracles and
+requires every case assertion to pass. Exact additional core pairings use `--expected-core-sha256` and
 `--core-source-commit`, with their actual bytes/embedded identity recorded.
+
+Fixed mode requires `--expected-addon-version` from the reviewed release contract
+and `--addon-source-pom` from the exact source checkout. The literal version must
+agree with the FluffyMachines project POM, the supplied raw JAR's single
+`plugin.yml` version, and both native runtime reports. The runner retains and
+hashes the source POM before boot and checks it again before final acceptance.
+Neither the raw descriptor nor a successful runtime report can choose its own
+expected version. Old `26.2.26` proof therefore cannot qualify `26.2.27`.
 
 CI runs normal and optimized Python rejection tests, then `verify_ci.py` against
 the same-job raw addon and immutable v83/Paper132. The wrapper binds clean source
 commit/tree, build API core source, actual runtime core identity, raw inputs,
 compiled helper, all probe/observer sources, ending logs, raw reports and saved
-normal-stop images. It independently rereads every operation/restart image before
+normal-stop images. It reads the independent expected addon version from the
+reviewed workflow's `LEGACY_ARTIFACT_VERSION`, requires the source POM and raw
+descriptor to agree, and records that contract in both source and native receipts.
+It independently rereads the retained POM and every operation/restart image before
 accepting. Evidence uploads run even after failure. Existing native gates remain
-required.
+required. Historical receipts keep their original source, readers and version
+pins; this contract does not relabel or replace them.
 
 ## Recovered baseline provenance
 
