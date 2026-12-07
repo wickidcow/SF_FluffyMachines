@@ -14,8 +14,7 @@ import java.util.regex.Pattern;
 
 public final class Constants {
 
-    public static final int SERVER_VERSION = Integer.parseInt(Bukkit.getVersion().replaceFirst(".*MC: ", "").replace(
-        ")", "").replace(".", ""));
+    public static final int SERVER_VERSION = MinecraftReleaseVersion.legacyKey(Bukkit.getMinecraftVersion());
 
     public static final Pattern VERSION_PATTERN = Pattern.compile("(DEV - )([0-9]+)");
 
