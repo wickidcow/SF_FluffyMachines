@@ -26,3 +26,7 @@ normal and Mini Barrel, occupied output, output-only reserve zero, unknown
 model, mixed known aliases, actual transfers, and clean restart, before
 integration. Existing display-manager cadence rebuilds the cosmetic display
 from the verified template; test its behavior as part of the pair.
+
+## Paired native qualification added
+
+The existing build now pins the exact staged core `a19c170e2f5602eddc126aba0df420e085d0d549` and reuses the existing compiled candidate and checksum-verified Paper 26.3 runtime assets. The additional disposable three-boot test seeds real registered Barrel/MiniBarrel production ticker input/output, including positive reserve, zero reserve with mixed old/new physical output, a full Mini Barrel with matching pending input, unrelated input and unknown custom models. It verifies preview/restart barrier, exact slot metadata and counts, reserve/capacity/trash/hologram policy, real one-item refill and three-item credit, journal scope, actual ItemDisplay refresh, restart and repeat behavior. Existing published-v83 native suites are retained. This is staged test source, not a passing native receipt yet; Folia and real connected-network proof are still separate.

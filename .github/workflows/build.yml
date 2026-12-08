@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: wickidcow/Slimefun-Legacy
-          ref: master
+          ref: a19c170e2f5602eddc126aba0df420e085d0d549
           path: .deps/Slimefun-Legacy
           persist-credentials: false
       - name: Set up Java 25
@@ -268,6 +268,17 @@ jobs:
           receipt['result'] = 'PASS'
           destination.write_text(json.dumps(receipt, indent=2) + '\n')
           PY
+      - name: Native paired v84 Barrel texture migration and restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .deps/Slimefun-Legacy rev-parse HEAD)" = "a19c170e2f5602eddc126aba0df420e085d0d549"
+          mapfile -t CORES < <(find .deps/Slimefun-Legacy/build/libs -maxdepth 1 -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*plain*')
+          test "${#CORES[@]}" = 1
+          python3 scripts/runtime/numeric_barrel/run_probe.py \
+            --core "${CORES[0]}" --addon "target/${OUTPUT_NAME}" \
+            --runtime-template .native-backpacks/26.3 --work-dir .native-numeric-barrel \
+            --java "$JAVA_HOME/bin/java" --timeout 300
       - name: Verify funded growth charging and crafting costs with native restart
         shell: bash
         run: |
@@ -427,6 +438,9 @@ jobs:
             .native-altar/source.json
             .native-altar/*/evidence/*
             .native-altar/*/plugins/FluffyAltarProbe/*.json
+            .native-numeric-barrel/*.log
+            .native-numeric-barrel/*.json
+            .native-numeric-barrel/plugins/NativeNumericBarrelProbe/*.txt
           include-hidden-files: true
           if-no-files-found: warn
       - name: Stage and verify versioned JAR

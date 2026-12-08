@@ -443,9 +443,11 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
                     + (before[4] == null ? 0 : before[4].getAmount());
             if (!preparedContents.safe() || preparedContents.amount() != physicalTotal) return false;
             try {
-                BarrelTextureSlots.publish(before, after, index -> BarrelNumericRefresh.read(menu, slots[index]),
+                if (!BarrelTextureSlots.publish(before, after, index -> BarrelNumericRefresh.read(menu, slots[index]),
                         (index, value) -> menu.replaceExistingItem(slots[index], value, false),
-                        BarrelNumericRefresh::snapshot, owns, BarrelNumericRefresh::isActive, menu::markDirty);
+                        BarrelNumericRefresh::snapshot, owns, BarrelNumericRefresh::isActive, menu::markDirty)) {
+                    return false;
+                }
             } catch (BarrelTextureSlots.Failure failure) {
                 // A fully restored owner can be retried. An ambiguous group
                 // must not participate in transfers until inspected. Never
