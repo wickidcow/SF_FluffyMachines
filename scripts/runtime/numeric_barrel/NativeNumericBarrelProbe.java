@@ -39,6 +39,8 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
     private String phase;
     private boolean resumeRequested;
     private boolean transferPerformed;
+    private final SlimefunBlockData[] seedOwners = new SlimefunBlockData[IDS.length];
+    private boolean seedCreated;
 
     @Override public void onEnable() {
         if (!"disposable".equals(System.getProperty("fluffy.numeric.probe"))) {
@@ -58,6 +60,12 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
                     if (!Slimefun.getRegistryRuntimeService().getSnapshot().isInitialRegistrationFinalized()) return;
                     require(Bukkit.isPrimaryThread(), "Barrel probe requires Paper main thread");
                     if (phase.equals("seed")) {
+                        if (!seedCreated) {
+                            createSeedOwners();
+                            seedCreated = true;
+                            return; // Yield to the actual scheduled newInstance callbacks.
+                        }
+                        if (!seedOwnersReady()) return;
                         cancel();
                         seed();
                         return;
@@ -179,7 +187,7 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
         return item;
     }
 
-    private void seed() throws Exception {
+    private void createSeedOwners() throws Exception {
         require(Slimefun.getItemTextureService().getModelData("STEEL_INGOT") == 0,
                 "Probe must begin with disabled texture mapping");
         var blocks = Slimefun.getDatabaseManager().getBlockDataController();
@@ -192,10 +200,43 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
             var barrel = barrel(index);
             loc.getBlock().setType(barrel.getItem().getType());
             var data = blocks.createBlock(loc, barrel.getId());
+            require(data != null, "Could not create Barrel owner " + index);
+            seedOwners[index] = data;
             if (!data.isDataLoaded()) blocks.loadBlockData(data);
             Slimefun.getTickerTask().disableTicker(loc);
+        }
+    }
+
+    private boolean seedOwnersReady() {
+        var blocks = Slimefun.getDatabaseManager().getBlockDataController();
+        for (int index = 0; index < IDS.length; index++) {
+            var loc = location(index);
+            var data = blocks.getBlockDataFromCache(loc);
+            require(data == seedOwners[index], "Seed owner changed before initialization: " + index);
+            if (!data.isDataLoaded() || data.getBlockMenu() == null || data.getData("stored") == null) return false;
+            Slimefun.getTickerTask().disableTicker(loc);
             var menu = data.getBlockMenu();
-            require(menu != null && barrel.getStored(loc.getBlock()) == 0, "New Barrel owner missing");
+            require(!menu.locked(), "Seed owner menu locked: " + index);
+            require("0".equals(data.getData("stored")) && barrel(index).getStored(loc.getBlock()) == 0,
+                    "New Barrel reserve must be initialized to zero: " + index);
+            ItemStack display = menu.getItemInSlot(SLOTS[0]);
+            ItemStack status = menu.getItemInSlot(22);
+            if (display == null || display.getType() != Material.BARRIER
+                    || status == null || status.getType() != Material.LIME_STAINED_GLASS_PANE) return false;
+            for (int i = 1; i < SLOTS.length; i++) {
+                require(empty(menu.getItemInSlot(SLOTS[i])), "New Barrel contains unexpected physical items");
+            }
+        }
+        return true;
+    }
+
+    private void seed() throws Exception {
+        require(seedOwnersReady(), "Actual scheduled Barrel initialization incomplete");
+        for (int index = 0; index < IDS.length; index++) {
+            var loc = location(index);
+            var barrel = barrel(index);
+            var data = seedOwners[index];
+            var menu = data.getBlockMenu();
             data.setData("trash", "false");
             data.setData("holo", "false");
             if (index == 2) data.setData("max-size", "64");

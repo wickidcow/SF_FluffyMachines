@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: wickidcow/Slimefun-Legacy
-          ref: a19c170e2f5602eddc126aba0df420e085d0d549
+          ref: f6b382b28885609b5ea052ea2b9b5bf45bdef88a
           path: .deps/Slimefun-Legacy
           persist-credentials: false
       - name: Set up Java 25
@@ -272,7 +272,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C .deps/Slimefun-Legacy rev-parse HEAD)" = "a19c170e2f5602eddc126aba0df420e085d0d549"
+          test "$(git -C .deps/Slimefun-Legacy rev-parse HEAD)" = "f6b382b28885609b5ea052ea2b9b5bf45bdef88a"
           mapfile -t CORES < <(find .deps/Slimefun-Legacy/build/libs -maxdepth 1 -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*plain*')
           test "${#CORES[@]}" = 1
           python3 scripts/runtime/numeric_barrel/run_probe.py \
