@@ -1,6 +1,7 @@
 package io.ncbpfluffybear.fluffymachines.items;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData;
 import com.xzavier0722.mc.plugin.slimefun4.storage.util.StorageCacheUtils;
+import io.ncbpfluffybear.fluffymachines.FluffyMachines;
 import io.github.thebusybiscuit.slimefun4.api.items.ItemGroup;
 import io.github.thebusybiscuit.slimefun4.api.items.ItemHandler;
 import io.github.thebusybiscuit.slimefun4.api.items.ItemSetting;
@@ -44,6 +45,10 @@ import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
@@ -70,6 +75,8 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
 
     private final int OVERFLOW_AMOUNT = 3240;
     private final Set<Location> activeDeliveries = ConcurrentHashMap.newKeySet();
+    // Weak menu keys do not retain unloaded inventories or old block owners.
+    private final Map<BlockMenu, Long> numericRefreshChecks = new WeakHashMap<>();
     public static final DecimalFormat STORAGE_INDICATOR_FORMAT = new DecimalFormat("###,###.####",
         DecimalFormatSymbols.getInstance(Locale.ROOT));
     private final ItemStack HOLOGRAM_OFF_ITEM = new CustomItemStack(Material.QUARTZ_SLAB, "&3Hologram &c(Disabled)");
@@ -104,8 +111,10 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
             }
             @Override
             public boolean canOpen(@Nonnull Block b, @Nonnull Player p) {
-                if (Utils.canOpen(b, p)) {
-                    updateMenu(b, StorageCacheUtils.getMenu(b.getLocation()), true, getCapacity(b));
+                if (Utils.canOpen(b, p) && !activeDeliveries.contains(b.getLocation())) {
+                    BlockMenu menu = StorageCacheUtils.getMenu(b.getLocation());
+                    if (menu == null || menu.locked()) return false;
+                    updateMenu(b, menu, true, getCapacity(b));
                     return true;
                 }
 
@@ -118,6 +127,8 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
             }
             @Override
             public int[] getSlotsAccessedByItemTransport(DirtyChestMenu menu, ItemTransportFlow flow, ItemStack item) {
+                if (menu.locked() || (menu instanceof BlockMenu live
+                        && activeDeliveries.contains(live.getLocation()))) return new int[0];
                 if (flow == ItemTransportFlow.INSERT) {
                     return INPUT_SLOTS;
                 } else if (flow == ItemTransportFlow.WITHDRAW) {
@@ -146,7 +157,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
                     BlockMenu inv = StorageCacheUtils.getMenu(location);
                     int capacity = getCapacity(b);
                     int stored = getStored(b);
-                    BarrelContents<ItemStack> checked = inv == null ? null : inspectContents(inv, b);
+                    BarrelContents<ItemStack> checked = inv == null || inv.locked() ? null : inspectContents(inv, b);
                     if (checked == null || !checked.safe()) {
                         e.setCancelled(true);
                         Utils.send(p, "&cThis barrel's storage could not be verified. Do not break it; ask an administrator.");
@@ -350,6 +361,9 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         BlockMenu inv = StorageCacheUtils.getMenu(b.getLocation());
         int capacity = getCapacity(b);
         if (inv == null || inv.locked()) return;
+        // A mixed old/new texture group may fail strict matching until the
+        // complete owner transaction succeeds. Prepare before syncRegistration.
+        if (!refreshNumericTextures(b, inv, capacity)) return;
         if (!syncRegistration(inv, b, capacity)) {
             if (inv.hasViewer()) refreshStatus(inv, getStored(b), capacity);
             return;
@@ -365,6 +379,96 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         // A player or Cargo may have removed buffered output since the last tick.
         // Refresh live viewers without rewriting identical status panes.
         if (inv.hasViewer()) refreshStatus(inv, getStored(b), capacity);
+    }
+
+    private boolean numericRefreshDue(BlockMenu menu) {
+        long now = System.nanoTime();
+        synchronized (numericRefreshChecks) {
+            Long last = numericRefreshChecks.get(menu);
+            if (last != null && now - last < 2_000_000_000L) return false;
+            numericRefreshChecks.put(menu, now);
+            return true;
+        }
+    }
+
+    /**
+     * The addon is the actual owner of the reserve identity and both buffers.
+     * Do not touch a raw persisted row, loosen matchMeta or credit/debit stock.
+     */
+    private boolean refreshNumericTextures(Block b, BlockMenu menu, int capacity) {
+        if (!BarrelNumericRefresh.isActive() || !numericRefreshDue(menu)) return true;
+        Location location = b.getLocation();
+        if (!Bukkit.isOwnedByCurrentRegion(location) || !activeDeliveries.add(location)) return false;
+        try {
+            var controller = Slimefun.getDatabaseManager().getBlockDataController();
+            var data = controller.getBlockDataFromCache(location);
+            if (data == null || !data.isDataLoaded() || data.isPendingRemove()
+                    || data.getBlockMenu() != menu || controller.isInventoryMutationBlocked(location)
+                    || SlimefunItem.getById(data.getSfId()) != this || menu.locked()) return false;
+            String reserve = data.getData("stored");
+            int stored = BarrelTransferMath.parseStored(reserve);
+            if (stored < 0 || capacity <= 0 || stored > capacity) return true;
+            String trash = data.getData("trash");
+            String holo = data.getData("holo");
+            String limit = data.getData("max-size");
+            int[] slots = {DISPLAY_SLOT, INPUT_SLOTS[0], INPUT_SLOTS[1], OUTPUT_SLOTS[0], OUTPUT_SLOTS[1]};
+            ItemStack[] before = new ItemStack[slots.length];
+            for (int i = 0; i < slots.length; i++) {
+                before[i] = BarrelNumericRefresh.snapshot(BarrelNumericRefresh.read(menu, slots[i]));
+            }
+            if (!isRegisteredItem(before[0]) || before[0].getAmount() != 1
+                    || !BarrelNumericRefresh.isPrivateTemplate(before[0])
+                    || (stored == 0 && before[3] == null && before[4] == null)) return true;
+
+            BooleanSupplier owns = () -> Bukkit.isOwnedByCurrentRegion(location)
+                    && location.getWorld() != null
+                    && location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)
+                    && activeDeliveries.contains(location)
+                    && controller.getBlockDataFromCache(location) == data
+                    && data.getBlockMenu() == menu && data.isDataLoaded() && !data.isPendingRemove()
+                    && !menu.locked() && !controller.isInventoryMutationBlocked(location)
+                    && SlimefunItem.getById(data.getSfId()) == this
+                    && Objects.equals(reserve, data.getData("stored"))
+                    && Objects.equals(trash, data.getData("trash"))
+                    && Objects.equals(holo, data.getData("holo"))
+                    && Objects.equals(limit, data.getData("max-size"));
+            if (!owns.getAsBoolean()) return false;
+            ItemStack[] after = BarrelNumericRefresh.prepare(location, before, stored);
+            if (after == null) return true;
+            if (!BarrelNumericRefresh.isPrivateTemplate(after[0])) return false;
+            var preparedContents = BarrelContents.inspect(stored, Utils.unKeyItem(after[0]), after[3], after[4],
+                    this::matchMeta, ItemStack::getAmount);
+            long physicalTotal = (long) stored
+                    + (before[3] == null ? 0 : before[3].getAmount())
+                    + (before[4] == null ? 0 : before[4].getAmount());
+            if (!preparedContents.safe() || preparedContents.amount() != physicalTotal) return false;
+            try {
+                BarrelTextureSlots.publish(before, after, index -> BarrelNumericRefresh.read(menu, slots[index]),
+                        (index, value) -> menu.replaceExistingItem(slots[index], value, false),
+                        BarrelNumericRefresh::snapshot, owns, BarrelNumericRefresh::isActive, menu::markDirty);
+            } catch (BarrelTextureSlots.Failure failure) {
+                // A fully restored owner can be retried. An ambiguous group
+                // must not participate in transfers until inspected. Never
+                // lock an unrelated replacement owner.
+                if (!failure.restored() && controller.getBlockDataFromCache(location) == data
+                        && data.getBlockMenu() == menu && data.isDataLoaded() && !data.isPendingRemove()) {
+                    menu.lock();
+                }
+                FluffyMachines.getInstance().getLogger().log(Level.SEVERE,
+                        "Barrel numeric texture transaction stopped; review its Doctor backup.", failure);
+                return false;
+            }
+            // Normal ticker display/status reconciliation now sees the new
+            // private identity. The normal dirty-save path persists the group.
+            // No balance or configuration is written by this migration.
+            return owns.getAsBoolean();
+        } catch (RuntimeException | LinkageError failure) {
+            FluffyMachines.getInstance().getLogger().log(Level.WARNING,
+                    "Barrel numeric texture refresh deferred; no balance correction attempted.", failure);
+            return false;
+        } finally {
+            activeDeliveries.remove(location);
+        }
     }
 
     void acceptInput(BlockMenu inv, Block b, int slot, int capacity) {
@@ -809,7 +913,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
         StorageCacheUtils.getMenu(b.getLocation()).replaceExistingItem(slot, displayItem);
     }
     public void insertAll(Player p, BlockMenu menu, Block b) {
-        if (activeDeliveries.contains(b.getLocation())) return;
+        if (menu.locked() || activeDeliveries.contains(b.getLocation())) return;
         if (!syncRegistration(menu, b, getCapacity(b))) return;
         ItemStack storedItem = Utils.unKeyItem(menu.getItemInSlot(DISPLAY_SLOT));
         PlayerInventory inv = p.getInventory();
