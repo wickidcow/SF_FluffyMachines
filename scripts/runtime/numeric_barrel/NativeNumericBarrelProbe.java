@@ -37,7 +37,7 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
     private static final int[] RESERVE = {128, 0, 64, 128};
     private final ItemStack foreign = new ItemStack(Material.DIRT, 7);
     private String phase;
-    private boolean resumeRequested;
+    private boolean liveRequested;
     private boolean transferPerformed;
     private final SlimefunBlockData[] seedOwners = new SlimefunBlockData[IDS.length];
     private boolean seedCreated;
@@ -71,19 +71,22 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
                         return;
                     }
                     var doctor = doctor();
-                    if (!doctor.isNumericStorageRefreshActive()) {
-                        if (!doctor.isSweepActive() && !resumeRequested) {
-                            resumeRequested = true;
-                            require(doctor.resume(result -> {}).accepted(), "Saved refresh could not resume");
-                        }
-                        return;
-                    }
-                    if (doctor.isSweepActive()) return;
+                    // A checkpoint is not authorization for deferred owner repair.
+                    if (doctor.isSweepActive() || !doctor.status().contains("refresh: checkpoint ready")) return;
+                    if (!liveRequested) require(!doctor.isNumericStorageRefreshActive(),
+                            "Restart unexpectedly enabled live repair");
                     for (int index = 0; index < IDS.length; index++) {
                         var data = load(index);
                         if (data == null || !data.isDataLoaded() || data.getBlockMenu() == null) return;
-                        tick(index, data);
                     }
+                    if (phase.equals("apply") && !liveRequested) {
+                        for (int index = 0; index < IDS.length; index++) tick(index, load(index));
+                        verifyUnits(false, false);
+                        require(doctor.enableLiveRefresh().accepted() && doctor.isNumericStorageRefreshActive(),
+                                "Explicit deferred owner authorization failed");
+                        liveRequested = true;
+                    }
+                    for (int index = 0; index < IDS.length; index++) tick(index, load(index));
                     for (int index = 0; index < 3; index++) {
                         if (!expected(index, 0, true).equals(load(index).getBlockMenu().getItemInSlot(SLOTS[0]))) return;
                     }
@@ -100,6 +103,9 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
                     }
                     cancel();
                     verifyJournal();
+                    if (phase.equals("apply"))
+                        require(doctor.disableLiveRefresh().accepted(), "Could not end live upgrade window");
+                    verifyDisabledOwnerRepair();
                     for (int index = 0; index < IDS.length; index++) save(load(index));
                     finish();
                 } catch (Throwable failure) {
@@ -140,7 +146,7 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
     }
 
     private void save(SlimefunBlockData data) throws Exception {
-        Slimefun.getDatabaseManager().getBlockDataController().saveBlockInventoryAsync(data)
+        Slimefun.getDatabaseManager().getBlockDataController().saveCurrentBlockInventoryAsync(data)
                 .get(10, TimeUnit.SECONDS);
     }
 
@@ -287,6 +293,7 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
                         "Read-only preview saved authorization");
                 require(doctor.begin("refresh", ignored -> {}).accepted(), "Explicit refresh confirmation failed");
                 require(doctor.status().contains("awaiting-restart"), "Missing restart barrier");
+                require(!doctor.isNumericStorageRefreshActive(), "Confirmation bypassed restart barrier");
                 verifyUnits(false, false);
                 finish();
             } catch (Throwable failure) { fail(failure); }
@@ -365,6 +372,42 @@ public final class NativeNumericBarrelProbe extends JavaPlugin {
                 require(identities.contains(prefix + SLOTS[i]) == changed, "Missing or unwanted before-image");
             }
         }
+    }
+
+    /** Real registered ticker must not change an eligible old output while live is OFF. */
+    private void verifyDisabledOwnerRepair() throws Exception {
+        var doctor = doctor();
+        require(!doctor.isNumericStorageRefreshActive() && !doctor.isSweepActive(),
+                "Numeric owner repair remained authorized outside the explicit window");
+        var journal = doctor.backupPath().resolve("items.tsv");
+        byte[] evidence = Files.readAllBytes(journal);
+        var data = load(0);
+        var menu = data.getBlockMenu();
+        int slot = SLOTS[3];
+        var canonical = menu.getItemInSlot(slot).clone();
+        var historical = expected(0, 3, false);
+        require(!canonical.equals(historical), "OFF control must exercise a real historical model");
+        menu.replaceExistingItem(slot, historical.clone());
+        byte[][] before = new byte[SLOTS.length][];
+        for (int i = 0; i < SLOTS.length; i++) {
+            var item = menu.getItemInSlot(SLOTS[i]);
+            before[i] = empty(item) ? null : item.serializeAsBytes();
+        }
+        tick(0, data);
+        for (int i = 0; i < SLOTS.length; i++) {
+            var item = menu.getItemInSlot(SLOTS[i]);
+            require(java.util.Arrays.equals(before[i], empty(item) ? null : item.serializeAsBytes()),
+                    "OFF ticker changed a physical or private slot: " + SLOTS[i]);
+        }
+        require(barrel(0).getStored(data.getLocation().getBlock()) == RESERVE[0] + 2
+                && Integer.toString(RESERVE[0] + 2).equals(data.getData("stored"))
+                && !menu.locked(), "OFF ticker changed reserve or menu custody");
+        require(java.util.Arrays.equals(evidence, Files.readAllBytes(journal)),
+                "OFF ticker appended migration evidence");
+        // Restore only the fixture's deliberate injection; no production rollback.
+        menu.replaceExistingItem(slot, canonical);
+        verifyUnits(true, true);
+        save(data);
     }
 
     private static boolean empty(ItemStack item) { return item == null || item.getType().isAir(); }

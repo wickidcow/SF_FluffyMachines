@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "verified_at": "2026-11-01",
+  "verified_at": "2026-12-10",
   "core": {
     "project": "wickidcow/Slimefun-Legacy",
     "version": "4.1.71",
@@ -37,13 +37,13 @@
     "26.3": {
       "project": "paper",
       "version": "26.3",
-      "build": 235,
+      "build": 273,
       "channel": "STABLE",
-      "metadata_url": "https://fill.papermc.io/v3/projects/paper/versions/26.3/builds/235",
-      "name": "paper-26.3-235.jar",
-      "url": "https://fill-data.papermc.io/v1/objects/4ebaf5c9da98c654bb8f17245799943dfb05a285830be4307bfdf7bc9ca024bf/paper-26.3-235.jar",
-      "size": 55261122,
-      "sha256": "4ebaf5c9da98c654bb8f17245799943dfb05a285830be4307bfdf7bc9ca024bf"
+      "metadata_url": "https://fill.papermc.io/v3/projects/paper/versions/26.3/builds/273",
+      "name": "paper-26.3-273.jar",
+      "url": "https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar",
+      "size": 55322066,
+      "sha256": "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
     }
   }
 }
