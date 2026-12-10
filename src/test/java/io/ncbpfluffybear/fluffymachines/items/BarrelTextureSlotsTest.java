@@ -105,4 +105,99 @@ class BarrelTextureSlotsTest {
         assertArrayEquals(OLD, live);
         assertEquals(2, dirty.get());
     }
+
+    @Test
+    void observedTransientOwnerLossStopsEveryReadAndWrite() {
+        for (int loseAt = 1; loseAt <= 10; loseAt++) {
+            var live = OLD.clone();
+            var reads = new AtomicInteger();
+            var writes = new AtomicInteger();
+            var dirty = new AtomicInteger();
+            var lost = new AtomicBoolean();
+            var trigger = new AtomicBoolean();
+            int index = loseAt;
+            var custody = new BarrelTextureSlots.Custody(() -> {
+                if (trigger.get() && !lost.getAndSet(true)) return false;
+                return true;
+            });
+            Runnable publication = () -> assertFalse(BarrelTextureSlots.publish(OLD, NEW, i -> {
+                assertFalse(lost.get());
+                if (reads.incrementAndGet() == index) trigger.set(true);
+                return live[i];
+            }, (i, value) -> {
+                assertFalse(lost.get());
+                writes.incrementAndGet();
+                live[i] = value;
+            }, value -> value, custody, () -> true, dirty::incrementAndGet));
+            if (index <= 5) publication.run();
+            else assertFalse(assertThrows(BarrelTextureSlots.Failure.class, publication::run).restored());
+            assertFalse(custody.getAsBoolean());
+            assertEquals(index, reads.get());
+            assertEquals(0, writes.get());
+            assertEquals(0, dirty.get());
+            assertArrayEquals(OLD, live);
+        }
+    }
+
+    @Test
+    void transientOwnerLossAfterWriteOrDirtyNeverCompensatesIntoReacquiredOwner() {
+        for (int loseAt = 1; loseAt <= 5; loseAt++) {
+            var live = OLD.clone();
+            var writes = new AtomicInteger();
+            var dirty = new AtomicInteger();
+            var trigger = new AtomicBoolean();
+            var reported = new AtomicBoolean();
+            int index = loseAt;
+            var custody = new BarrelTextureSlots.Custody(() -> {
+                if (trigger.get() && !reported.getAndSet(true)) return false;
+                return true;
+            });
+            var failure = assertThrows(BarrelTextureSlots.Failure.class, () ->
+                    BarrelTextureSlots.publish(OLD, NEW, i -> {
+                        assertFalse(reported.get());
+                        return live[i];
+                    }, (i, value) -> {
+                        assertFalse(reported.get());
+                        live[i] = value;
+                        if (writes.incrementAndGet() == index) trigger.set(true);
+                    }, value -> value, custody, () -> true, () -> {
+                        assertFalse(reported.get());
+                        dirty.incrementAndGet();
+                        if (index == 5) trigger.set(true);
+                    }));
+            assertFalse(failure.restored());
+            assertFalse(custody.getAsBoolean());
+            assertEquals(Math.min(4, index), writes.get());
+            assertEquals(index == 5 ? 1 : 0, dirty.get());
+        }
+    }
+
+    @Test
+    void ownerLossDuringRollbackReadOrWriteRetainsUnresolvedEvidence() {
+        for (boolean loseOnRead : new boolean[] {true, false}) {
+            var live = OLD.clone();
+            var writes = new AtomicInteger();
+            var authorized = new AtomicBoolean(true);
+            var trigger = new AtomicBoolean();
+            var reported = new AtomicBoolean();
+            var custody = new BarrelTextureSlots.Custody(() -> {
+                if (trigger.get() && !reported.getAndSet(true)) throw new IllegalStateException("Owner retired");
+                return true;
+            });
+            var failure = assertThrows(BarrelTextureSlots.Failure.class, () ->
+                    BarrelTextureSlots.publish(OLD, NEW, i -> {
+                        assertFalse(reported.get());
+                        if (loseOnRead && !authorized.get()) trigger.set(true);
+                        return live[i];
+                    }, (i, value) -> {
+                        assertFalse(reported.get());
+                        live[i] = value;
+                        if (writes.incrementAndGet() == 1) authorized.set(false);
+                        else if (!loseOnRead) trigger.set(true);
+                    }, value -> value, custody, authorized::get, () -> fail("Dirty after owner loss")));
+            assertFalse(failure.restored());
+            assertFalse(custody.getAsBoolean());
+            assertEquals(loseOnRead ? 1 : 2, writes.get());
+        }
+    }
 }

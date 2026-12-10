@@ -48,7 +48,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
-import java.util.function.BooleanSupplier;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
@@ -412,15 +411,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
             String holo = data.getData("holo");
             String limit = data.getData("max-size");
             int[] slots = {DISPLAY_SLOT, INPUT_SLOTS[0], INPUT_SLOTS[1], OUTPUT_SLOTS[0], OUTPUT_SLOTS[1]};
-            ItemStack[] before = new ItemStack[slots.length];
-            for (int i = 0; i < slots.length; i++) {
-                before[i] = BarrelNumericRefresh.snapshot(BarrelNumericRefresh.read(menu, slots[i]));
-            }
-            if (!isRegisteredItem(before[0]) || before[0].getAmount() != 1
-                    || !BarrelNumericRefresh.isPrivateTemplate(before[0])
-                    || (stored == 0 && before[3] == null && before[4] == null)) return true;
-
-            BooleanSupplier owns = () -> Bukkit.isOwnedByCurrentRegion(location)
+            var owns = new BarrelTextureSlots.Custody(() -> Bukkit.isOwnedByCurrentRegion(location)
                     && location.getWorld() != null
                     && location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)
                     && activeDeliveries.contains(location)
@@ -431,9 +422,20 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
                     && Objects.equals(reserve, data.getData("stored"))
                     && Objects.equals(trash, data.getData("trash"))
                     && Objects.equals(holo, data.getData("holo"))
-                    && Objects.equals(limit, data.getData("max-size"));
+                    && Objects.equals(limit, data.getData("max-size")));
+            if (!owns.getAsBoolean()) return false;
+            ItemStack[] before = new ItemStack[slots.length];
+            for (int i = 0; i < slots.length; i++) {
+                if (!owns.getAsBoolean()) return false;
+                before[i] = BarrelNumericRefresh.snapshot(BarrelNumericRefresh.read(menu, slots[i]));
+                if (!owns.getAsBoolean()) return false;
+            }
+            if (!isRegisteredItem(before[0]) || before[0].getAmount() != 1
+                    || !BarrelNumericRefresh.isPrivateTemplate(before[0])
+                    || (stored == 0 && before[3] == null && before[4] == null)) return true;
             if (!owns.getAsBoolean()) return false;
             ItemStack[] after = BarrelNumericRefresh.prepare(location, before, stored);
+            if (!owns.getAsBoolean()) return false;
             if (after == null) return true;
             if (!BarrelNumericRefresh.isPrivateTemplate(after[0])) return false;
             var preparedContents = BarrelContents.inspect(stored, Utils.unKeyItem(after[0]), after[3], after[4],
@@ -452,8 +454,7 @@ public class Barrel extends NonHopperableBlock implements DoubleHologramOwner {
                 // A fully restored owner can be retried. An ambiguous group
                 // must not participate in transfers until inspected. Never
                 // lock an unrelated replacement owner.
-                if (!failure.restored() && controller.getBlockDataFromCache(location) == data
-                        && data.getBlockMenu() == menu && data.isDataLoaded() && !data.isPendingRemove()) {
+                if (!failure.restored() && owns.getAsBoolean()) {
                     menu.lock();
                 }
                 FluffyMachines.getInstance().getLogger().log(Level.SEVERE,
