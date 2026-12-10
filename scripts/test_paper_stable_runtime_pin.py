@@ -10,7 +10,7 @@ from scripts.runtime.prepare_backpack_probe_inputs import validate_pins
 ROOT = Path(__file__).resolve().parents[1]
 PINS = ROOT / "scripts/runtime/backpack_probe_inputs.json"
 HISTORICAL = ROOT / "scripts/runtime/paper_26_3_beta_159_historical.json"
-STABLE_SHA = "4ebaf5c9da98c654bb8f17245799943dfb05a285830be4307bfdf7bc9ca024bf"
+STABLE_SHA = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
 BETA_SHA = "2224a0b2b6b096ff4c429ad926e97977213e4f633e90cb3a49b5eeb82f94bab0"
 
 
@@ -29,12 +29,12 @@ class StablePaperRuntimePinTest(unittest.TestCase):
 
     def test_26_3_stable_identity_is_exactly_the_official_reviewed_proposal(self):
         pin = self.pins["paper"]["26.3"]
-        self.assertEqual(pin["build"], 235)
-        self.assertEqual(pin["name"], "paper-26.3-235.jar")
-        self.assertEqual(pin["size"], 55261122)
+        self.assertEqual(pin["build"], 273)
+        self.assertEqual(pin["name"], "paper-26.3-273.jar")
+        self.assertEqual(pin["size"], 55322066)
         self.assertEqual(pin["sha256"], STABLE_SHA)
         self.assertEqual(pin["url"],
-                         f"https://fill-data.papermc.io/v1/objects/{STABLE_SHA}/paper-26.3-235.jar")
+                         f"https://fill-data.papermc.io/v1/objects/{STABLE_SHA}/paper-26.3-273.jar")
 
     def test_historical_beta_identity_is_retained_but_not_selected(self):
         history = json.loads(HISTORICAL.read_text(encoding="utf-8"))
@@ -57,7 +57,7 @@ class StablePaperRuntimePinTest(unittest.TestCase):
             validate_pins(modified)
 
     def test_bad_build_id_is_rejected_before_download(self):
-        for invalid in ("235", 0, True):
+        for invalid in ("273", 0, True):
             with self.subTest(invalid=invalid):
                 modified = copy.deepcopy(self.pins)
                 modified["paper"]["26.3"]["build"] = invalid
