@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import zipfile
 
+from phase_guard import FLAT_SETTINGS, verify_phase
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -48,6 +50,7 @@ def main():
     (work / "server.properties").write_text(
         "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nenforce-secure-profile=false\n"
         "level-type=minecraft:flat\ngenerate-structures=false\nview-distance=2\nsimulation-distance=2\n"
+        f"generator-settings={FLAT_SETTINGS}\n"
         "spawn-protection=0\npause-when-empty-seconds=-1\nmax-tick-time=120000\nenable-rcon=false\nenable-query=false\n")
     source = Path(__file__).with_name("NativeNumericBarrelProbe.java")
     classes = work / "classes"
@@ -79,7 +82,9 @@ def main():
                    "-Dterminal.jline=false", "-Dterminal.ansi=false", "-Dfluffy.numeric.probe=disposable",
                    "-Dfluffy.numeric.phase=" + phase, "-jar", "server.jar", "--nogui"]
         log = work / ("numeric-" + phase + ".log")
-        with log.open("w") as output:
+        if log.exists():
+            raise AssertionError("Refusing stale phase console")
+        with log.open("x") as output:
             process = subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
                 code = process.wait(timeout=args.timeout)
@@ -96,8 +101,7 @@ def main():
             raise AssertionError("Native numeric Barrel phase failed: " + phase)
         report = result.read_text()
         print(report, flush=True)
-        if "PASS " + phase + ":" not in report or "failures: 0" not in report:
-            raise AssertionError("Native numeric Barrel phase failed: " + phase)
+        verify_phase(phase, report, log.read_text(errors="replace"))
         evidence["phases"][phase] = report
         evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
     evidence["result"] = "PASS"

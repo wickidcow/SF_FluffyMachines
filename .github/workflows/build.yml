@@ -275,6 +275,8 @@ jobs:
           test "$(git -C .deps/Slimefun-Legacy rev-parse HEAD)" = "f6b382b28885609b5ea052ea2b9b5bf45bdef88a"
           mapfile -t CORES < <(find .deps/Slimefun-Legacy/build/libs -maxdepth 1 -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*plain*')
           test "${#CORES[@]}" = 1
+          python3 -m unittest discover -s scripts/runtime/numeric_barrel -p test_phase_guard.py
+          python3 -O -m unittest discover -s scripts/runtime/numeric_barrel -p test_phase_guard.py
           python3 scripts/runtime/numeric_barrel/run_probe.py \
             --core "${CORES[0]}" --addon "target/${OUTPUT_NAME}" \
             --runtime-template .native-backpacks/26.3 --work-dir .native-numeric-barrel \
