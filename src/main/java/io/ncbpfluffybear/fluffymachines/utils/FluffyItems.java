@@ -35,6 +35,11 @@ import org.bukkit.inventory.meta.ItemMeta;
  */
 public class FluffyItems {
 
+    // ExtraUtils.powerBuffer hardcodes a Chinese suffix. Keep its numeric formatting.
+    private static String englishPowerBuffer(double capacity) {
+        return LoreBuilderDynamic.power(capacity, " Buffer");
+    }
+
     public static final String DOLLY_OWNER_LORE = "&7Owner: ";
 
     private FluffyItems() {
@@ -168,7 +173,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &fvanilla&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoCraftingTable.CAPACITY),
+        englishPowerBuffer(AutoCraftingTable.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoCraftingTable.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack AUTO_ANCIENT_ALTAR = new SlimefunItemStack(
@@ -178,7 +183,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &5Ancient Altar&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoAncientAltar.CAPACITY),
+        englishPowerBuffer(AutoAncientAltar.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoAncientAltar.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack AUTO_TABLE_SAW = new SlimefunItemStack(
@@ -188,7 +193,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &6Table Saw&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoTableSaw.CAPACITY),
+        englishPowerBuffer(AutoTableSaw.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoTableSaw.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack WATER_SPRINKER = new SlimefunItemStack(
@@ -198,7 +203,7 @@ public class FluffyItems {
         "",
         "&7Automatically waters nearby crops",
         "",
-        LoreBuilderDynamic.powerBuffer(WaterSprinkler.CAPACITY),
+        englishPowerBuffer(WaterSprinkler.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(WaterSprinkler.ENERGY_CONSUMPTION) + " per crop"
     );
     public static final SlimefunItemStack GENERATOR_CORE = new SlimefunItemStack(
@@ -216,7 +221,7 @@ public class FluffyItems {
         "&eRight-click&7 the lever to generate power",
         "",
         LoreBuilderDynamic.power(CrankGenerator.RATE, " per use"),
-        LoreBuilderDynamic.powerBuffer(CrankGenerator.CAPACITY),
+        englishPowerBuffer(CrankGenerator.CAPACITY),
         "",
         Utils.multiBlockWarning()
     );
@@ -239,7 +244,7 @@ public class FluffyItems {
         "",
         "&7Unloads items from backpacks",
         "",
-        LoreBuilderDynamic.powerBuffer(BackpackUnloader.CAPACITY),
+        englishPowerBuffer(BackpackUnloader.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(BackpackUnloader.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack BACKPACK_LOADER = new SlimefunItemStack(
@@ -249,7 +254,7 @@ public class FluffyItems {
         "",
         "&7Loads items into backpacks",
         "",
-        LoreBuilderDynamic.powerBuffer(BackpackLoader.CAPACITY),
+        englishPowerBuffer(BackpackLoader.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(BackpackLoader.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack UPGRADED_EXPLOSIVE_PICKAXE = new SlimefunItemStack(
@@ -291,7 +296,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &eEnhanced Crafting Table&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoCrafter.CAPACITY),
+        englishPowerBuffer(AutoCrafter.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoCrafter.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack AUTO_MAGIC_WORKBENCH = new SlimefunItemStack(
@@ -301,7 +306,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &6Magic Workbench&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoCrafter.CAPACITY),
+        englishPowerBuffer(AutoCrafter.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoCrafter.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack AUTO_ARMOR_FORGE = new SlimefunItemStack(
@@ -311,7 +316,7 @@ public class FluffyItems {
         "",
         "&7Automatically crafts &6Armor Forge&7 items",
         "",
-        LoreBuilderDynamic.powerBuffer(AutoCrafter.CAPACITY),
+        englishPowerBuffer(AutoCrafter.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AutoCrafter.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack ADVANCED_AUTO_DISENCHANTER = new SlimefunItemStack(
@@ -322,7 +327,7 @@ public class FluffyItems {
         "&7Removes one selected enchantment from an item",
         "&7Requires an &6Ancient Book&7 to operate",
         "",
-        LoreBuilderDynamic.powerBuffer(AdvancedAutoDisenchanter.CAPACITY),
+        englishPowerBuffer(AdvancedAutoDisenchanter.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(AdvancedAutoDisenchanter.ENERGY_CONSUMPTION)
     );
     public static final SlimefunItemStack SCYTHE = new SlimefunItemStack(
@@ -380,7 +385,7 @@ public class FluffyItems {
         "&7A grinder, gold pan, and ore washer in one machine",
         LoreBuilder.machine(MachineTier.END_GAME, MachineType.MACHINE),
         LoreBuilder.speed(10),
-        LoreBuilderDynamic.powerBuffer(ElectricDustFabricator.CAPACITY),
+        englishPowerBuffer(ElectricDustFabricator.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(ElectricDustFabricator.ENERGY_CONSUMPTION)
     );
 
@@ -392,7 +397,7 @@ public class FluffyItems {
         "&7Recycles dust back into sifted ore",
         LoreBuilder.machine(MachineTier.END_GAME, MachineType.MACHINE),
         LoreBuilder.speed(1),
-        LoreBuilderDynamic.powerBuffer(ElectricDustRecycler.CAPACITY),
+        englishPowerBuffer(ElectricDustRecycler.CAPACITY),
         LoreBuilderDynamic.powerPerSecond(ElectricDustRecycler.ENERGY_CONSUMPTION)
     );
 
@@ -501,7 +506,7 @@ public class FluffyItems {
         "",
         LoreBuilder.machine(MachineTier.END_GAME, MachineType.MACHINE),
         LoreBuilder.speed(1),
-        LoreBuilderDynamic.powerBuffer(SmartFactory.getEnergyCapacity()),
+        englishPowerBuffer(SmartFactory.getEnergyCapacity()),
         LoreBuilderDynamic.powerPerSecond(SmartFactory.getEnergyConsumption())
     );
 
