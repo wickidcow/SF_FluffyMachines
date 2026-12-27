@@ -446,7 +446,7 @@ public class AutoCrafter extends SlimefunItem implements EnergyNetComponent {
 
         for (int j = 0; j < getInputSlots().length; j++) {
             ItemStack item = inv.getItemInSlot(getInputSlots()[j]);
-            if (!SlimefunUtils.isItemSimilar(item, recipe[j], true, false)) {
+            if (!CraftingIngredients.matches(item, recipe[j], false)) {
                 return false;
             }
         }
@@ -488,7 +488,7 @@ public class AutoCrafter extends SlimefunItem implements EnergyNetComponent {
 
         for (int j = 0; j < getInputSlots().length; j++) {
             ItemStack item = inv.getItemInSlot(getInputSlots()[j]);
-            if (!SlimefunUtils.isItemSimilar(item, recipe[j], true)) {
+            if (!CraftingIngredients.matches(item, recipe[j], true)) {
                 return RecipeMatch.NONE;
             }
 

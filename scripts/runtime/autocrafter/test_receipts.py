@@ -22,7 +22,7 @@ def environment():
             'registered_ticker_synchronized': False,
             'recipe_registry_class': 'io.github.thebusybiscuit.slimefun4.implementation.items.multiblocks.' + registry_class,
             'recipe_storage_before': 100, 'recipe_storage_after': 112, 'constructed_recipes': recipes})
-    return {'core_version': '4.1.83', 'fluffy_version': '26.2.26', 'providers': providers,
+    return {'core_version': '4.1.83', 'fluffy_version': '26.2.27', 'providers': providers,
             'public_recipe_registration': 'MultiBlockMachine.addRecipe',
             'public_virtual_registration': 'SlimefunItem.register/VirtualItemHandler'}
 

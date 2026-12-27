@@ -147,7 +147,7 @@ def expected_restart_cases(mode):
 
 
 def valid_environment(env):
-    if not isinstance(env, dict) or env.get("core_version") != "4.1.83" or env.get("fluffy_version") != "26.2.26":
+    if not isinstance(env, dict) or env.get("core_version") != "4.1.83" or env.get("fluffy_version") != "26.2.27":
         return False
     providers = env.get("providers")
     if (env.get("public_recipe_registration") != "MultiBlockMachine.addRecipe"
